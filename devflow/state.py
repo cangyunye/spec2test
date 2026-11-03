@@ -210,6 +210,9 @@ class GlobalState(TypedDict, total=False):
     doc_manifest: Optional[dict[str, Any]]   # 文档目录层（大文档集）：目录+ID+行号坐标；章节正文留磁盘不进 state
     doc_index_extracted: bool                # 分章 clarify 是否已对 manifest 跑过逐章抽取（只跑一次）
     doc_source_paths: list[str]              # agent 分析模式的原始语料路径（handoff 时供执行器按路径回查）
+    notices: list[dict[str, Any]]            # 面向用户的非对话通知（载入回执/引导提示）：UI 渠道，
+                                             # 不进 messages——LLM 抽取与压缩永远不会看到它；
+                                             # 条目 {id, level: info|warn, text, at}，web 经事件总线实时推送
 
     # ── 3. 子系统会话映射 ──────────────────────────────
     opencode_sessions: OpenCodeSessions

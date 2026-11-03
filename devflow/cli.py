@@ -325,7 +325,6 @@ def cmd_new(
     manifest 模式：只把文档目录放进会话，章节正文留磁盘，澄清阶段分章抽取。
     """
     from .config import settings
-    from .doc_index import doc_feed_notice, ingest_docs
 
     tid = thread_id or f"t-{uuid.uuid4().hex[:8]}"
     graph = build_graph_with_providers() if full else build_graph()
@@ -339,100 +338,63 @@ def cmd_new(
             console.print(f"[red]×[/] --set 参数解析失败: {e}")
             raise typer.Exit(code=1)
 
-    # 文档摄入：agent 分析（opencode/pi 读语料）→ 失败回退本地 manifest 模式
+    # 文档摄入：复用 doc_intake 唯一编排（agent 分析优先 → 失败回退本地；
+    # 单一小需求文档原文直喂）。web 聊天 / spec 走同一实现，修一处三端生效。
     feed_text: str | None = None
     if from_doc or api_doc or model_doc:
-        import asyncio as _asyncio
-
-        from .doc_agent import (
-            agent_feed_notice,
-            analyze_docs,
-            catalog_from_agent,
-            error_note,
-            exceeds_agent_budget,
-            patch_from_agent,
-            resolve_analyze_provider,
-        )
-        from .doc_index import expand_doc_inputs
-        from .nodes.clarify import _merge_requirement
-        from .state import SOURCE_DOC
+        from .doc_intake import intake_corpus
 
         corpus_paths = (
             [str(p) for p in (from_doc or [])]
             + [str(p) for p in (api_doc or [])]
             + [str(p) for p in (model_doc or [])]
         )
-        provider = resolve_analyze_provider()
-        if provider != "local":
-            est_files, _exp, _skip = expand_doc_inputs(
-                corpus_paths, max_files=max(1, settings.DOC_DIR_MAX_FILES)
+        result = intake_corpus(
+            corpus_paths,
+            root=Path(settings.DOC_INDEX_ROOT) / tid,
+            requirement=state["requirement"],
+            requirement_sources=dict(state.get("requirement_sources") or {}),
+            max_files=max(1, settings.DOC_DIR_MAX_FILES),
+            allow_single=True,
+            min_chars=settings.DOC_INDEX_MIN_CHARS,
+        )
+        for n in result.notices:
+            if n["level"] == "warn":
+                console.print(f"[yellow]![/] {n['text']}")
+            elif n["text"] != result.feed_text:  # 回执已有 ✓ 行，不重复
+                console.print(f"[dim]{n['text']}[/]")
+        if result.error:
+            console.print(f"[red]×[/] {result.error}")
+            raise typer.Exit(code=1)
+        state["requirement"] = result.requirement
+        state["requirement_sources"] = result.requirement_sources
+        if result.doc_manifest is not None:
+            state["doc_manifest"] = result.doc_manifest
+        if result.extract_now:
+            state["doc_index_extracted"] = True
+            state["doc_source_paths"] = list(result.files)
+        if result.mode == "agent":
+            console.print(
+                f"[green]✓[/] 已由 [bold]{result.provider}[/] 读取并分析文档集: "
+                f"语料约 {result.corpus_chars} 字符 / "
+                f"{len(result.doc_manifest['docs'])} 份文档 / "
+                f"{len(result.doc_manifest['apis'])} 接口 / "
+                f"{len(result.doc_manifest['models'])} 模型"
+                "（正文不进上下文）"
             )
-            over, est = exceeds_agent_budget(
-                est_files, settings.DOC_ANALYZE_MAX_CORPUS_CHARS
+        elif result.mode == "manifest":
+            console.print(
+                f"[green]✓[/] 已建立文档目录: [bold]{len(result.doc_manifest['chapters'])} 章 / "
+                f"{len(result.doc_manifest['apis'])} 接口 / "
+                f"{len(result.doc_manifest['models'])} 模型[/] "
+                f"→ {result.doc_manifest['root']}（正文不进上下文，澄清阶段分章抽取）"
             )
-            if over:
-                console.print(
-                    f"[yellow]![/] 语料约 {est} 字符，超出 agent 分析预算"
-                    f"（{settings.DOC_ANALYZE_MAX_CORPUS_CHARS}），改用分章抽取"
-                )
-            else:
-                try:
-                    payload = _asyncio.run(analyze_docs(corpus_paths, provider=provider))
-                except Exception as e:  # noqa: BLE001 — agent 失败回退本地
-                    console.print(f"[yellow]![/] {error_note(e)}")
-                else:
-                    patch = patch_from_agent(payload)
-                    catalog = catalog_from_agent(payload, corpus_paths, provider)
-                    merged = _merge_requirement(state["requirement"], patch)
-                    sources = dict(state.get("requirement_sources") or {})
-                    for key, val in patch.items():
-                        if key == "io_constraints":
-                            for sub in ("input", "output"):
-                                if str(val.get(sub) or "").strip():
-                                    sources[f"io_constraints.{sub}"] = SOURCE_DOC
-                        elif val:
-                            sources[key] = SOURCE_DOC
-                    state["requirement"] = merged
-                    state["requirement_sources"] = sources
-                    state["doc_manifest"] = catalog
-                    state["doc_index_extracted"] = True
-                    state["doc_source_paths"] = corpus_paths
-                    feed_text = agent_feed_notice(catalog, provider, corpus_chars=est)
-                    console.print(
-                        f"[green]✓[/] 已由 [bold]{provider}[/] 读取并分析文档集: "
-                        f"语料约 {est} 字符 / {len(catalog['docs'])} 份文档 / "
-                        f"{len(catalog['apis'])} 接口 / {len(catalog['models'])} 模型"
-                        "（正文不进上下文）"
-                    )
-        if feed_text is None:
-            # 本地解析：目录一层展开后走 ingest_docs（单文档小需求仍可原文直喂）
-            try:
-                files, expanded, _skipped = expand_doc_inputs(
-                    corpus_paths, max_files=max(1, settings.DOC_DIR_MAX_FILES)
-                )
-                if expanded:
-                    console.print("[dim]已展开目录：" + "、".join(expanded[:3]) + "[/]")
-                manifest, req_texts = ingest_docs(
-                    files, [], [],
-                    root=Path(settings.DOC_INDEX_ROOT) / tid,
-                    threshold=settings.DOC_INDEX_MIN_CHARS,
-                )
-            except (FileNotFoundError, ValueError, ImportError) as e:
-                console.print(f"[red]×[/] 读取文档失败: {e}")
-                raise typer.Exit(code=1)
-            if manifest is not None:
-                state["doc_manifest"] = manifest
-                console.print(
-                    f"[green]✓[/] 已建立文档目录: [bold]{len(manifest['chapters'])} 章 / "
-                    f"{len(manifest['apis'])} 接口 / {len(manifest['models'])} 模型[/] "
-                    f"→ {manifest['root']}（正文不进上下文，澄清阶段分章抽取）"
-                )
-                feed_text = doc_feed_notice(manifest)
-            else:
-                feed_text = req_texts[0]
-                console.print(
-                    f"[green]✓[/] 已读取需求文档: [bold]{files[0]}[/] ({len(feed_text)} 字符)"
-                )
+        else:
+            console.print(
+                f"[green]✓[/] 已读取需求文档: [bold]{result.files[0]}[/]"
+                f" ({len(result.feed_text)} 字符)"
+            )
+        feed_text = result.feed_text
 
     next(graph.stream(state, _config(thread_id=tid)))  # 触发 initial checkpoint
 

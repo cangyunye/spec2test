@@ -461,16 +461,6 @@ _PATH_START_OK_PREFIX = set(" \t\n\"'“”「『（(")
 # “D:\…”，若不在 OK 前缀里，前导引号会让候选被跳过 → 路径识别失败
 
 
-def looks_like_path_mention(text: str) -> bool:
-    """文本里是否出现路径样子的内容（用于「没识别到但确实给了路径」的提示）。"""
-    t = text or ""
-    if re.search(r"\.(md|markdown|txt|docx|json)(?![\w])", t, re.IGNORECASE):
-        return True  # 文档扩展名出现在句中即可（不要求结尾）
-    return bool(
-        re.search(r"(?:^|[\s\"'“”「『（(])(?:/|~/|\./|\.\./|[A-Za-z]:[\\/]|\\\\)", t)
-    )
-
-
 def scan_existing_paths(text: str, *, max_path_len: int = 400) -> list[str]:
     """从自由文本扫描磁盘上真实存在的文档路径（文件或含文档的目录）。
 

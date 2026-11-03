@@ -1170,3 +1170,22 @@ mark.lib-hl {
   color: var(--ink-2); font: 500 11px/1 inherit; padding: 5px 12px; cursor: pointer;
 }
 .toast-act:hover { color: var(--ink); border-color: var(--ink-3); }
+
+/* ── 文档路径确认 chip：检测到疑似路径时提议显式载入（服务端不再猜聊天意图）── */
+.doc-chip {
+  display: flex; align-items: center; gap: 10px;
+  margin: 0 0 6px; padding: 7px 12px;
+  border: 1px solid var(--border-2); border-radius: 10px;
+  background: var(--surface-2); font-size: 12px; color: var(--ink-2);
+}
+.doc-chip.hidden { display: none; }
+.doc-chip.pending { opacity: .55; pointer-events: none; }
+.doc-chip-label { color: var(--ink-2); }
+.doc-chip-actions { margin-left: auto; display: flex; gap: 6px; }
+.doc-chip-btn {
+  border: 1px solid var(--border-2); border-radius: 8px;
+  background: transparent; color: var(--ink-2);
+  padding: 4px 11px; font: inherit; font-size: 12px; cursor: pointer;
+}
+.doc-chip-btn:hover { color: var(--ink); border-color: var(--ink-3); background: var(--hl); }
+.doc-chip-btn.primary { color: var(--ink); border-color: var(--ink-3); }

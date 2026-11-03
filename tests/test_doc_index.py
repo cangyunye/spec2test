@@ -688,7 +688,9 @@ class TestScanExistingPaths:
         (d / "a.png").write_bytes(b"x")
         from devflow.doc_index import scan_existing_paths
 
-        assert scan_existing_paths(f"文件在 {d} 里") == []
+        # 无白名单文档的目录本身不能被命中（祖先目录是否含文档不作断言——
+        # 最长存在前缀会继续上溯，系统临时目录的内容因环境而异）
+        assert str(d) not in scan_existing_paths(f"文件在 {d} 里")
 
     def test_nonexistent_returns_empty(self):
         from devflow.doc_index import scan_existing_paths
@@ -700,13 +702,8 @@ class TestScanExistingPaths:
 
         assert scan_existing_paths("见 https://example.com/api/v1 文档") == []
 
-    def test_looks_like_path_mention(self):
-        from devflow.doc_index import looks_like_path_mention
-
-        assert looks_like_path_mention("路径 /data/docs 目录")
-        assert looks_like_path_mention("看 D:\\docs")
-        assert looks_like_path_mention("参考 需求.md")
-        assert not looks_like_path_mention("做一个订单系统，输入订单号")
+    # looks_like_path_mention 已随「聊天自动识别」移除：意图判断前移到前端 chip
+    # （web/static/app.js looksLikePathMention），服务端只做确定性解析与摄入
 
 
 class TestCurlyQuotes:
@@ -724,8 +721,3 @@ class TestCurlyQuotes:
         from devflow.doc_index import extract_doc_candidates
 
         assert extract_doc_candidates("看“/a/b.md”这个文件") == ["/a/b.md"]
-
-    def test_looks_like_path_mention_curly_windows(self):
-        from devflow.doc_index import looks_like_path_mention
-
-        assert looks_like_path_mention("路径：“D:\\docs\\需求”")

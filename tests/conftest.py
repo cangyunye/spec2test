@@ -31,7 +31,8 @@ def _force_mock_llm_unless_live():
     settings.LLM_PROVIDERS = []
     settings.LLM_USE_MOCK_FALLBACK = True
     # 文档分析器强制本地确定性摄入（本机可能装了 opencode/pi，auto 会真起子进程）；
-    # agent 模式用例自行 monkeypatch DOC_ANALYZE_PROVIDER + devflow.doc_agent.analyze_docs
+    # agent 模式用例自行 monkeypatch DOC_ANALYZE_PROVIDER + devflow.doc_intake.analyze_docs
+    # （摄入编排统一走 doc_intake，符号已 from-import 到该命名空间）
     settings.DOC_ANALYZE_PROVIDER = "local"
     yield
     (settings.LLM_PROVIDERS, settings.LLM_USE_MOCK_FALLBACK,

@@ -33,7 +33,7 @@ from typing import Any
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 from pydantic import BaseModel
 
@@ -90,6 +90,15 @@ def _bus(tid: str) -> RunBus:
 
 def _session_running(tid: str) -> bool:
     return _bus(tid).running or _tid_lock(tid).locked()
+
+
+def _push_bus_event(tid: str, event: dict[str, Any]) -> None:
+    """不驱动图的外部状态变更 → 手工写事件总线（在线订阅端实时收到）。"""
+    bus = _bus(tid)
+    bus.seq += 1
+    bus.buffer.append((bus.seq, event))
+    for sub in list(bus.subscribers):
+        sub.put_nowait((bus.seq, event))
 
 
 # ── run 落盘标记：服务重启时扫描续跑 ────────────────────────────────
@@ -165,14 +174,10 @@ def _paused_midway(graph: Any, tid: str) -> bool:
     return bool((snap.values or {}).get("messages"))
 
 
-async def start_run(tid: str, input_msg: Any, prepare: Any = None) -> dict[str, Any]:
+async def start_run(tid: str, input_msg: Any) -> dict[str, Any]:
     """把一次图推进放到后台执行，事件进 RunBus；立即返回。
 
     同一会话已有 run 在跑 → accepted=False。消费进度走 GET /events 订阅。
-    prepare：可选异步回调，在拿到会话锁、确认 accepted 之后、启动后台任务之前
-    执行（可安全 update_state / 做重 IO——比如聊天路径识别建文档目录），
-    返回值替换 input_msg；抛异常则释放锁并把错误上抛给调用方。
-    在锁外做这些事会和运行中的后台线程并发写 checkpoint（竞态）。
     """
     bus = _bus(tid)
     lock = _tid_lock(tid)
@@ -182,13 +187,6 @@ async def start_run(tid: str, input_msg: Any, prepare: Any = None) -> dict[str, 
     bus.running = True
     bus.stop_requested = False  # 新 run 不继承上一轮的终止请求
     bus.buffer.clear()  # seq 继续递增，旧游标依然有效
-    try:
-        if prepare is not None:
-            input_msg = await prepare()
-    except Exception:
-        bus.running = False
-        lock.release()
-        raise
     graph = build_graph_with_providers()
     bus.task = asyncio.create_task(_run_graph(graph, tid, input_msg, bus, lock))
     _mark_run(tid)
@@ -1336,224 +1334,165 @@ def _gate_resume(
     return Command(resume=decision)
 
 
-def _maybe_ingest_doc_paths(tid: str, text: str) -> tuple[str | None, dict[str, Any] | None, str | None]:
-    """聊天路径识别：消息里贴了文档路径/目录 → 建语料目录挂会话。
+def _notice(level: str, text: str) -> dict[str, Any]:
+    return {"id": uuid.uuid4().hex[:8], "level": level, "text": text, "at": time.time()}
 
-    会话尚未挂 manifest 且消息含可读的文档候选（POSIX / Windows 盘符路径的文件，
-    或绝对目录——目录按白名单扩展名一层展开、上限 DOC_DIR_MAX_FILES）时：
-      - DOC_ANALYZE_PROVIDER=opencode/pi（或 auto 且本机装了对应 CLI）：
-        把语料路径交给 agent 读取分析，结构化返回需求关键要素 + 目录摘要；
-        失败自动回退本地解析并在提示里注明原因
-      - local（默认回退）：按内容嗅探分拣建 doc manifest + 分章抽取
-    同步重 IO / CLI 子进程，调用方须放线程池，且只在 start_run 的锁内执行。
 
-    返回 (最终消息文本或 None, manifest 或 None, 用户提示或 None)：
-      - 成功 → (残留正文或载入回执, manifest, None/展开与跳过回执)
-      - 部分路径不存在 → 照常处理，提示注明跳过清单
-      - 路径都不存在 / 处理失败 → (剥掉路径后的残留文本或 None, None, 引导提示)
-        （Windows 盘符路径出现在非 Windows 服务上时额外说明，而不是静默当文本）
-      - 会话已写入过需求内容 → 不摄入（分章抽取只跑一次的守卫会让 manifest
-        半生效），提示新开会话再贴文档
-    最终文本为 None = 本轮不放 HumanMessage（只剩提示）。
+def _commit_intake(graph: Any, tid: str, vals: dict[str, Any],
+                   patch: dict[str, Any], notices: list[dict[str, Any]]) -> None:
+    """载入结果落 checkpoint（通知随同一笔写入，持久可回放）+ 通知推事件总线（在线端实时）。
+
+    通知是 UI 渠道：只进 state.notices，绝不进 messages——LLM 抽取与压缩永远
+    看不到它；前端按 notice.id 对「实时事件」与「会话回放」去重。
     """
-    import os as _os
+    if notices:
+        kept = [n for n in (vals.get("notices") or []) if isinstance(n, dict)][-49:]
+        patch["notices"] = kept + notices
+    graph.update_state(_config(thread_id=tid), patch)
+    for n in notices:
+        _push_bus_event(tid, {"type": "notice", "notice": n})
 
+
+def _intake_doc_paths(graph: Any, tid: str, vals: dict[str, Any], text: str) -> dict[str, Any]:
+    """解析消息里的文档路径并摄入文档集（复用 doc_intake.intake_corpus 唯一实现）。
+
+    路径解析是确定性规则：token 提取 + 「磁盘上存在的最长前缀」扫描兜底（含空格/
+    中文/引号的粘贴形态天然支持）；要不要按文档处理由用户在前端确认 chip 上显式
+    决定——服务端不猜意图、不改写消息、不往对话流注入提示（通知走 state.notices
+    + 事件总线，LLM transcript 只留真实对话）。同步重 IO / CLI 子进程，调用方须
+    放线程池，且只在会话锁内执行。
+
+    返回 {found, mode, provider, consumed, residual, expanded, skipped, summary,
+    corpus_chars, notices[, hint]}；found=False 时带 hint（HTTP 层转 422）。
+    residual = 剥掉已处理路径后的残余正文：非空由前端按普通消息发送；为空则由
+    端点直接启动抽取轮（clarify 的 manifest 分支不依赖用户消息）。
+    """
     from devflow.config import settings
-    from devflow.doc_agent import (
-        agent_feed_notice,
-        analyze_docs,
-        catalog_from_agent,
-        error_note,
-        exceeds_agent_budget,
-        patch_from_agent,
-        resolve_analyze_provider,
-    )
-    from devflow.doc_index import (
-        build_doc_index,
-        classify_docs,
-        doc_feed_notice,
-        expand_doc_inputs,
-        extract_doc_candidates,
-        looks_like_path_mention,
-        scan_existing_paths,
-    )
-    from devflow.nodes.clarify import _merge_requirement, _requirement_has_content
-    from devflow.state import SOURCE_DOC
-
-    graph = build_graph_with_providers()
-    try:
-        vals = graph.get_state(_config(thread_id=tid)).values or {}
-    except Exception:
-        vals = {}
-    if vals.get("doc_manifest"):
-        return text, None, None  # 已挂目录：后续消息不再识别（避免中途误吞文本）
+    from devflow.doc_index import extract_doc_candidates, expand_doc_inputs, scan_existing_paths
+    from devflow.doc_intake import intake_corpus
 
     candidates = extract_doc_candidates(text)
     # 文件直取；目录按白名单扩展名一层展开（上限防整盘目录灌爆）
-    existing, expanded, skipped = expand_doc_inputs(
+    existing, _expanded, skipped = expand_doc_inputs(
         candidates, max_files=max(1, settings.DOC_DIR_MAX_FILES)
     )
     # token 切分不认识带空格路径（粘贴自资源管理器常见）：候选全部落空、或存在
     # 跳过项时，用文件系统扫描兜底（最长存在前缀），命中则并入候选。
     # 例：「…/需求 文档 集 目录下」会先切出半截候选「…/需求」，扫描能还原完整目录。
-    residual_paths = candidates
     if not existing or skipped:
-        scanned = [p for p in scan_existing_paths(text) if p not in candidates]
-        if scanned:
-            candidates = candidates + scanned
-            residual_paths = scanned  # 扫描命中的完整路径才能整段从消息里剥掉
-            s_files, s_exp, s_skip = expand_doc_inputs(
-                scanned, max_files=max(1, settings.DOC_DIR_MAX_FILES)
-            )
-            existing = list(dict.fromkeys(existing + s_files))
-            expanded += s_exp
-            skipped = s_skip  # 扫描命中的路径必然存在，丢弃 token 阶段的误报
-    if not candidates:
-        if looks_like_path_mention(text):
-            note = (
-                "检测到疑似文档路径，但按路径解析不到（常见原因：路径含空格且未加引号、"
-                "路径不存在、或服务端不可读）。可改用引号包裹完整路径，或上传文档；"
-                "也可以直接描述需求。"
-            )
-            return text, None, note
-        return text, None, None
+        candidates += [p for p in scan_existing_paths(text) if p not in candidates]
+    consumed = list(dict.fromkeys(candidates))
 
+    result = intake_corpus(
+        consumed,
+        root=Path(settings.DOC_INDEX_ROOT) / tid,
+        requirement=vals.get("requirement") or {},
+        requirement_sources=dict(vals.get("requirement_sources") or {}),
+        max_files=max(1, settings.DOC_DIR_MAX_FILES),
+    )
     residual = text
-    for p in residual_paths:
+    for p in consumed:
         residual = residual.replace(p, " ")
     residual = re.sub(r"\s+", " ", residual).strip()
 
-    # Windows 盘符/UNC 路径出现在非 Windows 服务上：明确告知，别让用户以为系统装没看见
-    win_like = [
-        p for p in skipped
-        if re.match(r"^[A-Za-z]:[\\/]", p) or p.startswith("\\\\")
-    ]
-    win_hint = (
-        "检测到 Windows 盘符路径（" + "、".join(win_like[:3]) + "），但当前服务运行在"
-        "非 Windows 系统，读不到该路径——请上传文档，或改用本机可读的路径。"
-        if win_like and _os.name != "nt" else ""
-    )
+    if result.error:
+        return {"found": False, "consumed": [], "residual": residual,
+                "skipped": result.skipped, "hint": result.error}
 
-    if not existing:
-        note = (
-            "消息里的路径都不存在或不可读，未按文档处理："
-            + "、".join(skipped[:5])
-            + "。请检查路径（需为服务端可读的路径）；路径含空格时请用引号包裹完整路径，"
-            "或直接上传文档。"
-        )
-        if win_hint:
-            note += "\n" + win_hint
-        return (residual or None), None, note
-    if _requirement_has_content(vals.get("requirement") or {}):
-        note = (
-            "检测到文档路径，但本会话已写入过需求内容——两份需求来源混在一起会让"
-            "覆盖自检失真，本次未按文档目录处理。建议新开会话，首条消息直接贴文档路径；"
-            "或把文档里的关键信息直接描述给我。"
-        )
-        return (residual or None), None, note
+    notices = [_notice(n["level"], n["text"]) for n in result.notices]
+    patch: dict[str, Any] = {"doc_manifest": result.doc_manifest}
+    if result.extract_now:
+        patch.update({
+            "requirement": result.requirement,
+            "requirement_sources": result.requirement_sources,
+            "doc_index_extracted": True,  # agent 已预填，无须再走分章抽取
+            "doc_source_paths": list(result.files),
+            "requirement_confirmed": False,
+        })
+    _commit_intake(graph, tid, vals, patch, notices)
+    m = result.doc_manifest or {}
+    return {
+        "found": True, "mode": result.mode, "provider": result.provider,
+        "consumed": consumed, "residual": residual,
+        "expanded": result.expanded, "skipped": result.skipped,
+        "summary": {
+            "docs": len(m.get("docs") or []), "apis": len(m.get("apis") or []),
+            "models": len(m.get("models") or []),
+        },
+        "corpus_chars": result.corpus_chars, "notices": notices,
+    }
 
-    # 提示拼装（展开/跳过/跨系统）——agent 与本地两条路共用
-    note_parts: list[str] = []
-    if expanded:
-        note_parts.append("已展开目录：" + "、".join(expanded[:3]))
-    if skipped:
-        note_parts.append(
-            f"{len(skipped)} 个路径未找到已忽略：" + "、".join(skipped[:5])
-        )
-    if win_hint:
-        note_parts.append(win_hint)
-    note = "；".join(note_parts) or None
 
-    # agent 模式：opencode/pi 直接读取语料并梳理关键要素（服务端不自读原文）
-    provider = resolve_analyze_provider()
-    if provider != "local":
-        over, est = exceeds_agent_budget(
-            existing, settings.DOC_ANALYZE_MAX_CORPUS_CHARS
-        )
-        if over:
-            # 超预算回落 local：agent 整语料读全部文档，小窗口模型可能内部静默截断
-            note = (note + "；" if note else "") + (
-                f"语料约 {est} 字符，超出 agent 分析预算"
-                f"（{settings.DOC_ANALYZE_MAX_CORPUS_CHARS}），已改用分章抽取"
-            )
-        else:
-            try:
-                payload = asyncio.run(analyze_docs(existing, provider=provider))
-            except Exception as e:  # noqa: BLE001 — agent 失败回退本地，不阻断流程
-                logger.warning("doc agent(%s) 分析失败，回退本地解析: %s", provider, e)
-                note = (note + "；" if note else "") + error_note(e)
-            else:
-                patch = patch_from_agent(payload)
-                catalog = catalog_from_agent(payload, existing, provider)
-                merged = _merge_requirement(vals.get("requirement") or {}, patch)
-                sources = dict(vals.get("requirement_sources") or {})
-                for key, val in patch.items():
-                    if key == "io_constraints":
-                        for sub in ("input", "output"):
-                            if str(val.get(sub) or "").strip():
-                                sources[f"io_constraints.{sub}"] = SOURCE_DOC
-                    elif val:
-                        sources[key] = SOURCE_DOC
-                graph.update_state(_config(thread_id=tid), {
-                    "requirement": merged,
-                    "requirement_sources": sources,
-                    "doc_manifest": catalog,
-                    "doc_index_extracted": True,  # 无须再走分章抽取
-                    "doc_source_paths": list(existing),
-                    "requirement_confirmed": False,
-                })
-                logger.info("doc agent(%s) 分析完成：%d 份文档 / %d 接口 / %d 模型，语料约 %d 字符",
-                            provider, len(catalog["docs"]), len(catalog["apis"]),
-                            len(catalog["models"]), est)
-                final = residual or agent_feed_notice(
-                    catalog, provider, corpus_chars=est
-                )
-                return final, catalog, note
+class DocIntakeBody(BaseModel):
+    text: str  # 用户消息原文（前端「载入文档」chip 确认后原样提交）
 
-    # local 回退/默认：确定性摄入 + 分章抽取
-    try:
-        reqs, apis, models = classify_docs(existing)
-        manifest = build_doc_index(
-            reqs, apis, models, root=Path(settings.DOC_INDEX_ROOT) / tid
-        )
-    except (FileNotFoundError, ValueError, ImportError) as e:
-        note = f"文档摄入失败（{e}），已按普通消息继续；可检查文件格式后重试。"
-        return (residual or None), None, note
 
-    graph.update_state(_config(thread_id=tid), {"doc_manifest": manifest})
-    final = residual or doc_feed_notice(manifest)
-    return final, manifest, note
+@app.post("/api/sessions/{tid}/doc/intake")
+async def intake_docs(tid: str, body: DocIntakeBody) -> dict[str, Any]:
+    """解析消息里的文档路径并摄入文档集（显式交互，等价 CLI --from-doc）。
+
+    前端检测到消息疑似包含文档路径时弹确认 chip，用户点「载入文档集」才调用
+    本端点；点「仍按文本发送」则消息走 /messages 纯文本通道。会话锁内执行
+    （update_state 与运行中的图互斥）；重 IO（扫描/解析/agent 子进程）放线程池。
+
+    成功 → {found, mode, provider, consumed, residual, notices, kicked, ...}：
+    前端渲染 notices、剥掉 consumed 路径后把残余正文按普通消息发送；残余为空
+    时本端点已直接 start_run 启动抽取轮（kicked=true），前端只需挂 SSE。
+    found=false（路径都不可读）→ 422 + 引导文案，消息仍可按文本发送。
+    """
+    if not _thread_exists(tid):
+        raise HTTPException(404, f"会话不存在: {tid}")
+    if _session_running(tid):
+        raise HTTPException(409, "该会话正在推进中，请等当前流程结束或暂停后再载入文档")
+    graph = build_graph_with_providers()
+    if _gate_pending(graph, tid):
+        raise HTTPException(409, "当前有等待确认的门禁，请先在门禁卡片上完成选择，再载入文档")
+    if _paused_midway(graph, tid):
+        raise HTTPException(409, "流程已终止在半途：请先点输入框的「⏵ 继续」从断点续跑，再载入文档")
+    async with _tid_lock(tid):
+        try:
+            vals = graph.get_state(_config(thread_id=tid)).values or {}
+        except Exception as e:
+            raise HTTPException(404, f"会话不存在或读取失败: {e}")
+        if vals.get("doc_manifest"):
+            raise HTTPException(409, "会话已挂载文档目录，不再重复载入；如需更换文档集请新开会话")
+        from devflow.nodes.clarify import _requirement_has_content
+
+        if _requirement_has_content(vals.get("requirement") or {}):
+            raise HTTPException(409, (
+                "本会话已写入过需求内容——两份需求来源混在一起会让覆盖自检失真，"
+                "本次未载入。建议新开会话，首条消息直接贴文档路径后点「载入文档集」；"
+                "或把文档里的关键信息直接描述给我。"
+            ))
+        result = await asyncio.to_thread(_intake_doc_paths, graph, tid, vals, body.text)
+    if not result.get("found"):
+        raise HTTPException(422, result.get("hint") or "未能载入文档")
+    # 纯路径消息（残余正文为空）：直接启动抽取轮——clarify 的 manifest 分支
+    # 不依赖用户消息；agent 预填模式则直奔需求确认门禁
+    kicked = False
+    if not str(result.get("residual") or "").strip():
+        r = await start_run(tid, {"messages": []})
+        kicked = bool(r.get("accepted"))
+    return {**result, "kicked": kicked}
 
 
 @app.post("/api/sessions/{tid}/messages")
 async def send_message(tid: str, body: SendMessage) -> dict[str, Any]:
     """提交用户消息：立即返回，进度走 GET /events 订阅。
 
-    消息里贴了文档路径（会话未挂 manifest 时）→ 自动建目录挂会话，
-    等价 CLI --from-doc；识别与提示走 start_run 锁内的 prepare 回调，
-    重 IO 放线程池（不阻塞事件循环）。
+    消息原文原样进对话——服务端不再从聊天文本识别文档路径，也不剥改文本或
+    注入提示消息（旧行为已移除）。文档载入走显式交互：前端检测到消息疑似
+    包含路径时弹确认 chip，用户确认后调 POST /api/sessions/{tid}/doc/intake，
+    载入成功后前端剥掉已处理的路径、把残余正文作为普通消息发到这里。
     """
     if not _thread_exists(tid):
         raise HTTPException(404, f"会话不存在: {tid}")
-    if _gate_pending(build_graph_with_providers(), tid):
+    graph = build_graph_with_providers()
+    if _gate_pending(graph, tid):
         raise HTTPException(409, "当前有等待确认的门禁，请先在门禁卡片上完成选择，再继续对话")
-    if _paused_midway(build_graph_with_providers(), tid):
+    if _paused_midway(graph, tid):
         raise HTTPException(409, "流程已终止在半途：请先点输入框的「⏵ 继续」从断点续跑，再发送消息")
-
-    async def _prepare() -> dict[str, Any]:
-        final, _manifest, note = await asyncio.to_thread(
-            _maybe_ingest_doc_paths, tid, body.text
-        )
-        messages: list[Any] = []
-        if final:
-            messages.append(HumanMessage(content=final))
-        if note:
-            messages.append(AIMessage(content=note))
-        if not messages:
-            messages.append(HumanMessage(content=body.text))
-        return {"messages": messages}
-
-    result = await start_run(tid, None, prepare=_prepare)
+    result = await start_run(tid, {"messages": [HumanMessage(content=body.text)]})
     if not result.get("accepted"):
         raise HTTPException(409, result.get("reason", "该会话正在推进中"))
     return result
@@ -1740,15 +1679,6 @@ async def _normalize_case_fields(body: CaseNormalizeBody) -> tuple[dict[str, str
     cleaned = {k: str(out.get(k) or "").strip() for k in _CASE_KEYS}
     cleaned = {k: v for k, v in cleaned.items() if v}
     return cleaned, bool(cleaned)
-
-
-def _push_bus_event(tid: str, event: dict[str, Any]) -> None:
-    """不驱动图的外部状态变更 → 手工写事件总线（在线订阅端实时收到）。"""
-    bus = _bus(tid)
-    bus.seq += 1
-    bus.buffer.append((bus.seq, event))
-    for sub in list(bus.subscribers):
-        sub.put_nowait((bus.seq, event))
 
 
 def _manual_case_guard(graph: Any, tid: str) -> dict[str, Any]:

@@ -389,7 +389,7 @@ def run_spec(
     from langgraph.types import Command
 
     from .config import settings
-    from .doc_index import concat_chapter_slices, doc_feed_notice, ingest_docs
+    from .nodes.clarify import _merge_requirement
     from .orchestrator import build_graph_with_providers, initial_state
     from .cli import apply_assignments
 
@@ -398,84 +398,48 @@ def run_spec(
     graph = build_graph_with_providers()
     journal = SpecJournal()
 
-    # 文档摄入：agent 分析（opencode/pi 读语料）→ 失败回退本地 manifest 模式
-    from .doc_agent import (
-        agent_feed_notice,
-        analyze_docs,
-        catalog_from_agent,
-        error_note,
-        exceeds_agent_budget,
-        patch_from_agent,
-        resolve_analyze_provider,
-    )
-    from .doc_index import expand_doc_inputs
-    from .nodes.clarify import _merge_requirement
-    from .state import SOURCE_DOC
+    # 文档摄入：复用 doc_intake 唯一编排（agent 分析优先 → 失败/超预算回退本地；
+    # 单一小需求文档原文直喂）。与 CLI new / web 聊天同源，修一处三端生效。
+    from .doc_intake import intake_corpus
 
     corpus_paths = (
         [str(doc_path)] + [str(p) for p in (api_docs or [])]
         + [str(p) for p in (model_docs or [])]
     )
-    agent_patch: dict[str, Any] | None = None
-    manifest: dict[str, Any] | None = None
-    provider = resolve_analyze_provider()
-    if provider != "local":
-        est_files, _exp, _skip = expand_doc_inputs(
-            corpus_paths, max_files=max(1, settings.DOC_DIR_MAX_FILES)
-        )
-        over, est = exceeds_agent_budget(
-            est_files, settings.DOC_ANALYZE_MAX_CORPUS_CHARS
-        )
-        if over:
-            _say(console, f"[yellow]![/] 语料约 {est} 字符，超出 agent 分析预算"
-                          f"（{settings.DOC_ANALYZE_MAX_CORPUS_CHARS}），改用分章抽取")
-        else:
-            try:
-                payload = asyncio.run(analyze_docs(corpus_paths, provider=provider))
-            except Exception as e:  # noqa: BLE001 — agent 失败回退本地
-                _say(console, f"[yellow]![/] {error_note(e)}")
-            else:
-                agent_patch = patch_from_agent(payload)
-                manifest = catalog_from_agent(payload, corpus_paths, provider)
-                doc_text = json.dumps(agent_patch, ensure_ascii=False)
-                feed_text = agent_feed_notice(
-                    manifest, provider, corpus_chars=est
-                )
-                _say(console, f"[green]✓[/] 已由 [bold]{provider}[/] 读取并分析文档集: "
-                              f"语料约 {est} 字符 / {len(manifest['docs'])} 份文档 / "
-                              f"{len(manifest['apis'])} 接口 / {len(manifest['models'])} 模型"
-                              "（正文不进上下文）")
-                journal.record("doc_agent", provider=provider, files=len(manifest["docs"]),
-                               apis=len(manifest["apis"]), models=len(manifest["models"]),
-                               corpus_chars=est)
-    if manifest is None:
-        files, expanded, _skipped = expand_doc_inputs(
-            corpus_paths, max_files=max(1, settings.DOC_DIR_MAX_FILES)
-        )
-        if expanded:
-            _say(console, "[dim]已展开目录：" + "、".join(expanded[:3]) + "[/]")
-        if not files:
-            raise ValueError("没有可读的文档（路径不存在或目录内无 .md/.txt/.docx/.json）")
-        manifest, req_texts = ingest_docs(
-            files, [], [],
-            root=Path(settings.DOC_INDEX_ROOT) / tid,
-            threshold=settings.DOC_INDEX_MIN_CHARS,
-        )
-        if manifest is not None:
-            doc_text = concat_chapter_slices(
-                manifest, per_chapter_chars=2000, total_chars=20000
-            )
-            feed_text = doc_feed_notice(manifest)
-            _say(console, f"[green]✓[/] 已建立文档目录: [bold]{len(manifest['chapters'])} 章 / "
-                          f"{len(manifest['apis'])} 接口 / {len(manifest['models'])} 模型[/] "
-                          f"→ {manifest['root']}（分章抽取，正文不整份进上下文）")
-            journal.record("doc_index", root=manifest["root"], chapters=len(manifest["chapters"]),
-                           apis=len(manifest["apis"]), models=len(manifest["models"]))
-        else:
-            doc_text = req_texts[0]
-            feed_text = doc_text
-            _say(console, f"[green]✓[/] 已读取需求文档: [bold]{files[0]}[/]（{len(doc_text)} 字符）")
-            journal.record("doc", path=str(files[0]), chars=len(doc_text))
+    intake = intake_corpus(
+        corpus_paths,
+        root=Path(settings.DOC_INDEX_ROOT) / tid,
+        max_files=max(1, settings.DOC_DIR_MAX_FILES),
+        allow_single=True,
+        min_chars=settings.DOC_INDEX_MIN_CHARS,
+    )
+    manifest: dict[str, Any] | None = intake.doc_manifest
+    doc_text = intake.doc_text
+    feed_text = intake.feed_text
+    for n in intake.notices:
+        if n["level"] == "warn":
+            _say(console, f"[yellow]![/] {n['text']}")
+        elif n["text"] != intake.feed_text:  # 回执已有 ✓ 行，不重复
+            _say(console, f"[dim]{n['text']}[/]")
+    if intake.error:
+        raise ValueError(intake.error)
+    if intake.mode == "agent":
+        _say(console, f"[green]✓[/] 已由 [bold]{intake.provider}[/] 读取并分析文档集: "
+                      f"语料约 {intake.corpus_chars} 字符 / {len(manifest['docs'])} 份文档 / "
+                      f"{len(manifest['apis'])} 接口 / {len(manifest['models'])} 模型"
+                      "（正文不进上下文）")
+        journal.record("doc_agent", provider=intake.provider, files=len(manifest["docs"]),
+                       apis=len(manifest["apis"]), models=len(manifest["models"]),
+                       corpus_chars=intake.corpus_chars)
+    elif intake.mode == "manifest":
+        _say(console, f"[green]✓[/] 已建立文档目录: [bold]{len(manifest['chapters'])} 章 / "
+                      f"{len(manifest['apis'])} 接口 / {len(manifest['models'])} 模型[/] "
+                      f"→ {manifest['root']}（分章抽取，正文不整份进上下文）")
+        journal.record("doc_index", root=manifest["root"], chapters=len(manifest["chapters"]),
+                       apis=len(manifest["apis"]), models=len(manifest["models"]))
+    else:
+        _say(console, f"[green]✓[/] 已读取需求文档: [bold]{intake.files[0]}[/]（{len(doc_text)} 字符）")
+        journal.record("doc", path=str(intake.files[0]), chars=len(doc_text))
 
     _say(console, f"[cyan]▶[/] spec 全自动模式启动 thread_id=[bold]{tid}[/]"
                   "（无评审 · 缺口 AI 脑补 · 全按推荐 · 不写 checklist 库）")
@@ -488,23 +452,19 @@ def run_spec(
         if set_fields:
             state["requirement"] = apply_assignments(state["requirement"], set_fields)
             journal.record("set", fields=set_fields)
-        if manifest is not None:
-            state["doc_manifest"] = manifest
-            if agent_patch is not None:
-                # agent 分析结果直接预填 requirement（doc_manifest 已置 extracted，
-                # 澄清阶段不再走分章抽取；validate 只追问真正缺失的字段）
-                state["requirement"] = _merge_requirement(state["requirement"], agent_patch)
-                sources = dict(state.get("requirement_sources") or {})
-                for key, val in agent_patch.items():
-                    if key == "io_constraints":
-                        for sub in ("input", "output"):
-                            if str(val.get(sub) or "").strip():
-                                sources[f"io_constraints.{sub}"] = SOURCE_DOC
-                    elif val:
-                        sources[key] = SOURCE_DOC
-                state["requirement_sources"] = sources
-                state["doc_index_extracted"] = True
-                state["doc_source_paths"] = corpus_paths
+        if intake.doc_manifest is not None:
+            state["doc_manifest"] = intake.doc_manifest
+        if intake.mode == "agent":
+            # agent 分析结果直接预填 requirement（doc_manifest 已置 extracted，
+            # 澄清阶段不再走分章抽取；validate 只追问真正缺失的字段）。
+            # --set 字段已先落地，agent 预填按合并语义压在其上（与旧顺序一致）。
+            state["requirement"] = _merge_requirement(state["requirement"], intake.requirement)
+            state["requirement_sources"] = {
+                **(state.get("requirement_sources") or {}),
+                **intake.requirement_sources,
+            }
+            state["doc_index_extracted"] = True
+            state["doc_source_paths"] = list(intake.files)
         next(graph.stream(state, config))  # 触发 initial checkpoint（与 cmd_new 同路径）
 
         # 首条消息喂入（manifest 模式 = 短文案，抽取走分章路径；普通模式 = 全文）

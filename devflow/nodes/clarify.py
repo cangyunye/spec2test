@@ -299,7 +299,12 @@ DOC_EXTRACT_USER_TEMPLATE = """请从下面这些需求文档章节原文中抽�
 
 
 def _is_doc_feed_notice(text: str) -> bool:
-    """是否为文档载入回执（本地分章 / agent 分析两种短文案）。"""
+    """是否为文档载入回执（本地分章 / agent 分析两种短文案）。
+
+    Web 聊天已不再把回执写进 messages（通知走 state.notices UI 渠道）；
+    CLI new/spec --from-doc 与 auto_run 仍以回执短文案作首条消息喂入，
+    本判定据此让这类消息不进抽取（回执不是需求内容）。
+    """
     t = (text or "").strip()
     return t.startswith("（已载入需求文档集") or (
         t.startswith("（已由 ") and "读取并分析文档集" in t
@@ -709,12 +714,26 @@ async def clarify_extract_async(state: GlobalState) -> dict[str, Any]:
 
     ok_ret = {"last_error": None, "last_error_code": None, "last_error_retryable": None}
 
+    # mode_update 在所有返回路径之前初始化（透传到本轮每个出口）
+    mode_update: dict[str, Any] = {}
+
+    # 1.5 文档目录模式（在「无用户输入」早退之前）：会话挂了 doc manifest、需求
+    # 还基本为空、且没抽取过 → 需求字段从章节分批抽取（章节正文不进对话上下文），
+    # 成功后本会话不再进此分支；之后用户补充的消息仍走下方常规单轮抽取。
+    # web 显式载入文档集后可能没有任何用户消息（纯路径消息不进对话），抽取必须照常触发。
+    manifest = state.get("doc_manifest")
+    if (
+        manifest
+        and not state.get("doc_index_extracted")
+        and not _requirement_has_content(existing)
+    ):
+        return await _extract_from_doc_index_async(state, existing, latest_user_text, mode_update)
+
     # 若完全没用户输入，直接返回（不做事）
     if not latest_user_text.strip():
         return {"requirement": existing, "clarify_round_user_chars": 0, **ok_ret}
 
-    # 1.5 模式切换指令识别（短路）；mode_update 会透传到本轮所有返回路径
-    mode_update: dict[str, Any] = {}
+    # 1.6 模式切换指令识别（短路）
     new_mode, residual = detect_mode_switch(latest_user_text)
     if new_mode is not None:
         mode_update["clarify_mode"] = new_mode
@@ -725,7 +744,7 @@ async def clarify_extract_async(state: GlobalState) -> dict[str, Any]:
         else:
             return {"requirement": existing, "clarify_round_user_chars": 0, **ok_ret, **mode_update}
 
-    # 1.6 承接上文：本轮输入只是「继续/重试」类指令 → 把之前没写进需求的用户原文
+    # 1.7 承接上文：本轮输入只是「继续/重试」类指令 → 把之前没写进需求的用户原文
     # 一并放进 prompt（典型场景：LLM 故障期间回答没写入，恢复后用户发「继续」）。
     earlier_context: list[str] = []
     if _is_continuation(latest_user_text):
@@ -740,17 +759,6 @@ async def clarify_extract_async(state: GlobalState) -> dict[str, Any]:
                 **ok_ret,
                 **mode_update,
             }
-
-    # 1.7 文档目录模式：会话挂了 doc manifest、需求还基本为空、且没抽取过 →
-    # 需求字段从章节分批抽取（章节正文不进对话上下文），成功后本会话不再进此分支；
-    # 之后用户补充的消息仍走下方常规单轮抽取
-    manifest = state.get("doc_manifest")
-    if (
-        manifest
-        and not state.get("doc_index_extracted")
-        and not _requirement_has_content(existing)
-    ):
-        return await _extract_from_doc_index_async(state, existing, latest_user_text, mode_update)
 
     # 1.8 语料已分析过（分章抽取 / agent 读取）：载入回执短文案不做单轮抽取——
     # 回执不是需求内容，放它进抽取（尤其 mock 兜底）会覆盖刚从文档得到的字段

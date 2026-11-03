@@ -62,6 +62,14 @@
 
       <footer class="composer">
         <div id="cfgChips" class="cfg-chips hidden"></div>
+        <!-- 文档路径确认 chip：检测到消息疑似含路径时提议显式载入（服务端不再猜聊天意图） -->
+        <div id="docChip" class="doc-chip hidden">
+          <span class="doc-chip-label">检测到文档路径</span>
+          <span class="doc-chip-actions">
+            <button id="btnDocIntake" class="doc-chip-btn primary" title="解析路径并载入文档集（等价命令行 --from-doc）">⇪ 载入文档集</button>
+            <button id="btnDocAsText" class="doc-chip-btn" title="不做文档处理，消息原样进入对话">仍按文本发送</button>
+          </span>
+        </div>
         <div class="composer-meta">
           <span id="composerHint">输入需求，回车开始</span>
           <span id="composerTimer" class="mono"></span>

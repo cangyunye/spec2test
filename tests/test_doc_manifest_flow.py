@@ -526,7 +526,7 @@ class TestWebApi:
         docs = sorted(r.json()["docs"], key=lambda d: d["name"])  # 文件名前缀 = 上传序
         assert [d["kind"] for d in docs] == ["requirement", "api", "model"]
 
-    # ── 聊天路径识别（POST /messages 首条消息贴路径 → 自动建目录挂会话）──
+    # ── 显式文档载入（POST /doc/intake：前端 chip 确认后调用；聊天不再自动识别）──
 
     def _wait_idle(self, client, tid: str, timeout: float = 30.0) -> None:
         import time
@@ -538,8 +538,8 @@ class TestWebApi:
             time.sleep(0.05)
         raise AssertionError("会话运行超过 30s 仍未空闲")
 
-    def test_message_with_doc_paths_ingests_manifest(self, client, tmp_path):
-        """消息里贴 3 个真实文档路径 → 自动建目录挂会话 + 消息替换为载入回执。"""
+    def test_intake_pure_paths_kicks_extraction_without_message(self, client, tmp_path):
+        """纯路径载入 → manifest 挂会话 + 直接启动抽取轮，零占位消息进对话。"""
         d = tmp_path / "userdocs"
         d.mkdir()
         (d / "需求.md").write_text(
@@ -552,9 +552,14 @@ class TestWebApi:
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
 
-        text = f"{d / '需求.md'} {d / 'api.json'} {d / 'models.md'}"
-        r = client.post(f"/api/sessions/{tid}/messages", json={"text": text})
+        r = client.post(
+            f"/api/sessions/{tid}/doc/intake",
+            json={"text": f"{d / '需求.md'} {d / 'api.json'} {d / 'models.md'}"},
+        )
         assert r.status_code == 200
+        body = r.json()
+        assert body["found"] is True and body["mode"] == "manifest"
+        assert body["residual"] == "" and body["kicked"] is True  # 纯路径 → 服务端直接起轮
         self._wait_idle(client, tid)
 
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
@@ -562,98 +567,109 @@ class TestWebApi:
         assert m and len(m["docs"]) == 3
         kinds = {doc["name"]: doc["kind"] for doc in m["docs"]}
         assert set(kinds.values()) == {"requirement", "api", "model"}
-        # 首条消息被替换为载入回执（纯路径消息剥完为空 → 短文案占位）
-        human = [str(getattr(msg, "content", msg)) for msg in vals.get("messages") or []]
-        assert any("已载入需求文档集" in t for t in human)
+        assert vals.get("doc_index_extracted") is True  # 抽取轮已跑（mock 分片不并入）
+        # 回执走 notices 渠道，对话流里没有任何占位消息
+        notices_text = " ".join(str(n.get("text") or "") for n in vals.get("notices") or [])
+        assert "已载入需求文档集" in notices_text
+        human = [str(getattr(msg, "content", msg)) for msg in vals.get("messages") or []
+                 if getattr(msg, "type", None) == "human" or
+                 (isinstance(msg, dict) and msg.get("type") == "human")]
+        assert human == []
 
-    def test_message_with_bogus_paths_stays_plain_text(self, client):
-        """路径都不存在 → 原样按普通文本澄清，不建目录。"""
+    def test_intake_bogus_paths_rejected_then_plain_text(self, client):
+        """路径都不存在 → 422 + 引导文案；消息仍可按纯文本走澄清。"""
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        r = client.post(
-            f"/api/sessions/{tid}/messages",
-            json={"text": "/no/such/需求.md /no/such/api.json 看看这些文档"},
-        )
-        assert r.status_code == 200
+        text = "/no/such/需求.md /no/such/api.json 看看这些文档"
+        r = client.post(f"/api/sessions/{tid}/doc/intake", json={"text": text})
+        assert r.status_code == 422
+        assert "引号" in r.json()["detail"]
+
+        r2 = client.post(f"/api/sessions/{tid}/messages", json={"text": text})
+        assert r2.status_code == 200
         self._wait_idle(client, tid)
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
-        assert not vals.get("doc_manifest")
+        assert not vals.get("doc_manifest")  # 没建目录
+        human = [str(getattr(msg, "content", msg)) for msg in vals.get("messages") or []]
+        assert any("看看这些文档" in t for t in human)  # 原样进对话，未被剥改
 
-    def test_second_message_after_manifest_not_reingested(self, client, tmp_path):
-        """已挂 manifest 的会话：后续消息里的路径不再触发识别（不误吞文本）。"""
+    def test_second_intake_after_manifest_conflict_409(self, client, tmp_path):
+        """已挂 manifest 的会话：重复载入 409；后续消息原样进对话（不剥路径）。"""
         d = tmp_path / "docs2"
         d.mkdir()
         (d / "需求.md").write_text("# 需求\n\n## 登录\n密码 8~20 位。\n", encoding="utf-8")
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages",
-                    json={"text": f"{d / '需求.md'} 请开始"})
+        r = client.post(f"/api/sessions/{tid}/doc/intake",
+                        json={"text": f"{d / '需求.md'} 请开始"})
+        assert r.status_code == 200
+        assert r.json()["residual"] == "请开始"  # 残余正文由前端按普通消息发送
+        assert r.json()["kicked"] is False
+        client.post(f"/api/sessions/{tid}/messages", json={"text": "请开始"})
         self._wait_idle(client, tid)
         m1 = client.get(f"/api/sessions/{tid}").json()["values"].get("doc_manifest")
         assert m1
 
+        r2 = client.post(f"/api/sessions/{tid}/doc/intake",
+                         json={"text": f"补充 {d / '需求.md'} 的边界"})
+        assert r2.status_code == 409
+        # 消息原样进对话（服务端不再识别与剥改聊天文本）
         client.post(f"/api/sessions/{tid}/messages",
                     json={"text": f"补充一下 {d / '需求.md'} 的边界场景"})
         self._wait_idle(client, tid)
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
         assert vals.get("doc_manifest") == m1  # 没有重建目录
-        # 消息原样进对话（路径没被剥）
         human = [str(getattr(msg, "content", msg)) for msg in vals.get("messages") or []]
         assert any("补充一下" in t and "需求.md" in t for t in human)
 
 
-class TestStartRunPrepare:
-    """start_run 的 prepare 回调：锁内执行、产出替换 input、busy 时不执行。"""
+class TestDocIntakeEndpoint:
+    """POST /doc/intake 的会话态守卫：busy / 已有需求内容。"""
 
-    @pytest.mark.asyncio
-    async def test_prepare_runs_inside_lock_and_replaces_input(self):
+    def test_intake_busy_session_409(self, client):
         import web.server as ws
 
-        tid = f"w-prepare-{uuid.uuid4().hex[:6]}"
-        graph = ws.build_graph_with_providers()
-        graph.update_state(ws._config(thread_id=tid), ws.initial_state())
-        called = {}
-
-        async def prepare():
-            called["ran"] = True
-            return {"messages": [HumanMessage(content="prepare 产出的消息")]}
-
-        r = await ws.start_run(tid, None, prepare=prepare)
-        assert r["accepted"] is True
-        # 等 run 跑完（mock LLM 很快），轮询 running
-        import time
-        for _ in range(200):
-            if not ws._session_running(tid):
-                break
-            await asyncio.sleep(0.05)
-        assert called.get("ran") is True
-        vals = graph.get_state(ws._config(thread_id=tid)).values
-        texts = [str(getattr(m, "content", "")) for m in vals.get("messages") or []]
-        assert any("prepare 产出的消息" in t for t in texts)
-
-    @pytest.mark.asyncio
-    async def test_busy_session_skips_prepare(self):
-        import web.server as ws
-
-        tid = f"w-busy-{uuid.uuid4().hex[:6]}"
-        lock = ws._tid_lock(tid)
-        await lock.acquire()  # 模拟已有 run 占锁
-        called = {}
-
-        async def prepare():
-            called["ran"] = True
-            return {"messages": []}
-
+        tid = f"w-intake-busy-{uuid.uuid4().hex[:6]}"
+        ws.build_graph_with_providers().update_state(
+            ws._config(thread_id=tid), ws.initial_state()
+        )
+        ws._bus(tid).running = True  # 模拟运行态（_session_running 的判据之一）
         try:
-            r = await ws.start_run(tid, None, prepare=prepare)
-            assert r["accepted"] is False
-            assert called == {}  # 锁外绝不执行 prepare（不写 checkpoint）
+            r = client.post(f"/api/sessions/{tid}/doc/intake",
+                            json={"text": "/tmp/x.md"})
+            assert r.status_code == 409
+            assert "正在推进中" in r.json()["detail"]
         finally:
-            lock.release()
+            ws._bus(tid).running = False
+
+    def test_intake_blocked_when_requirement_has_content(self, client, tmp_path):
+        """会话已有需求内容再载入 → 409 + 引导新开会话（两份来源不混）。"""
+        import web.server as ws
+
+        d = tmp_path / "late"
+        d.mkdir()
+        (d / "需求.md").write_text("# 需求\n\n## 登录\n密码 8~20 位。\n", encoding="utf-8")
+        tid = f"w-{uuid.uuid4().hex[:8]}"
+        assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
+        req = {
+            "project_context": "订单导出工具",
+            "io_constraints": {"input": "订单号列表", "output": "Excel"},
+            "acceptance_criteria": ["导出文件可打开"],
+            "edge_cases": ["订单号不存在时提示"],
+        }
+        ws.build_graph_with_providers().update_state(
+            ws._config(thread_id=tid), {"requirement": req}
+        )
+        r = client.post(f"/api/sessions/{tid}/doc/intake",
+                        json={"text": f"{d / '需求.md'} 用这个文档"})
+        assert r.status_code == 409
+        assert "新开会话" in r.json()["detail"]
+        vals = client.get(f"/api/sessions/{tid}").json()["values"]
+        assert not vals.get("doc_manifest")  # 未摄入
 
 
 class TestChatIngestFeedback:
-    """P1-3/4/5：贴路径的分支反馈——混写合并、阻塞引导、部分失败清单。"""
+    """贴路径 + 正文混写、部分失败清单、会话删除回收（/doc/intake 分支反馈）。"""
 
     def _wait_idle(self, client, tid: str, timeout: float = 30.0) -> None:
         import time
@@ -665,7 +681,7 @@ class TestChatIngestFeedback:
         raise AssertionError("会话运行超过 30s 仍未空闲")
 
     def test_paths_with_prose_merges_both(self, client, tmp_path, monkeypatch):
-        """路径 + 正文混写：分章抽取与残留正文各抽各的、合并进同一份需求。"""
+        """路径 + 正文混写：载入建目录并返回残余正文，残余按普通消息抽取后合并。"""
         from devflow.nodes import clarify as clarify_mod
 
         d = tmp_path / "mixdocs"
@@ -688,9 +704,15 @@ class TestChatIngestFeedback:
 
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        text = f"{d / '需求.md'} 系统要支持批量上传审核"
-        assert client.post(f"/api/sessions/{tid}/messages",
-                           json={"text": text}).status_code == 200
+        r = client.post(
+            f"/api/sessions/{tid}/doc/intake",
+            json={"text": f"{d / '需求.md'} 系统要支持批量上传审核"},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["residual"] == "系统要支持批量上传审核"  # 路径剥净，正文保留
+        assert body["kicked"] is False  # 有残余正文：由前端按普通消息发送
+        client.post(f"/api/sessions/{tid}/messages", json={"text": body["residual"]})
         self._wait_idle(client, tid)
 
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
@@ -701,55 +723,29 @@ class TestChatIngestFeedback:
         src = vals.get("requirement_sources") or {}
         assert src.get("acceptance_criteria") in ("user", "doc")
 
-    def test_blocked_when_requirement_has_content(self, client, tmp_path):
-        """会话已有需求内容再贴路径 → 不摄入 + 引导新开会话 + 路径被剥。"""
-        d = tmp_path / "late"
-        d.mkdir()
-        (d / "需求.md").write_text("# 需求\n\n## 登录\n密码 8~20 位。\n", encoding="utf-8")
-        tid = f"w-{uuid.uuid4().hex[:8]}"
-        assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        # 直接写一个"已有实质内容"的 requirement（不走第一轮——mock 会填满需求
-        # 并停在需求确认门禁，门禁期的 /messages 是 409，到不了识别分支）
-        import web.server as ws
-
-        req = {
-            "project_context": "订单导出工具",
-            "io_constraints": {"input": "订单号列表", "output": "Excel"},
-            "acceptance_criteria": ["导出文件可打开"],
-            "edge_cases": ["订单号不存在时提示"],
-        }
-        ws.build_graph_with_providers().update_state(
-            ws._config(thread_id=tid), {"requirement": req}
-        )
-        client.post(f"/api/sessions/{tid}/messages",
-                    json={"text": f"{d / '需求.md'} 用这个文档"})
-        self._wait_idle(client, tid)
-
-        vals = client.get(f"/api/sessions/{tid}").json()["values"]
-        assert not vals.get("doc_manifest")  # 未摄入
-        human_ai = [str(getattr(m, "content", m)) for m in vals.get("messages") or []]
-        assert any("新开会话" in t for t in human_ai)  # 引导提示
-        assert all("需求.md" not in t or "新开会话" in t for t in human_ai if "用这个文档" in t)
-
     def test_partial_missing_paths_reports_skipped(self, client, tmp_path):
-        """一真一假路径：真的摄入、假的进跳过清单提示。"""
+        """一真一假路径：真的摄入、假的进跳过清单通知。"""
         d = tmp_path / "part"
         d.mkdir()
         (d / "需求.md").write_text("# 需求\n\n## 登录\n密码 8~20 位。\n", encoding="utf-8")
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages",
-                    json={"text": f"{d / '需求.md'} /no/such/api.json"})
+        r = client.post(
+            f"/api/sessions/{tid}/doc/intake",
+            json={"text": f"{d / '需求.md'} /no/such/api.json"},
+        )
+        assert r.status_code == 200
+        assert r.json()["skipped"] == ["/no/such/api.json"]
         self._wait_idle(client, tid)
 
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
         m = vals.get("doc_manifest")
         assert m and len(m["docs"]) == 1
-        texts = [str(getattr(msg, "content", msg)) for msg in vals.get("messages") or []]
-        assert any("未找到已忽略" in t and "/no/such/api.json" in t for t in texts)
+        notices_text = " ".join(str(n.get("text") or "") for n in vals.get("notices") or [])
+        assert "未找到已忽略" in notices_text and "/no/such/api.json" in notices_text
 
     def test_delete_session_removes_doc_dir(self, client, tmp_path):
-        """删除会话回收文档目录（聊天识别建的 DOC_INDEX_ROOT/<tid>）。"""
+        """删除会话回收文档目录（聊天载入建的 DOC_INDEX_ROOT/<tid>）。"""
         from devflow.config import settings
 
         d = tmp_path / "gc"
@@ -757,8 +753,9 @@ class TestChatIngestFeedback:
         (d / "需求.md").write_text("# 需求\n\n## 登录\n密码 8~20 位。\n", encoding="utf-8")
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages",
-                    json={"text": str(d / "需求.md")})
+        r = client.post(f"/api/sessions/{tid}/doc/intake",
+                        json={"text": str(d / "需求.md")})
+        assert r.status_code == 200
         self._wait_idle(client, tid)
         doc_dir = Path(settings.DOC_INDEX_ROOT) / tid
         assert doc_dir.is_dir()
@@ -956,7 +953,7 @@ class TestDirectoryWindowsPaths:
         raise AssertionError("会话运行超过 30s 仍未空闲")
 
     def test_directory_path_expands_one_level(self, client, tmp_path):
-        """贴目录路径 → 一层展开白名单文档（png 忽略）+ 展开回执。"""
+        """贴目录路径载入 → 一层展开白名单文档（png 忽略）+ 展开通知。"""
         d = tmp_path / "docdir"
         d.mkdir()
         (d / "需求.md").write_text("# 需求\n\n## 登录\n密码 8~20 位。\n", encoding="utf-8")
@@ -965,36 +962,34 @@ class TestDirectoryWindowsPaths:
         (d / "截图.png").write_bytes(b"\x89PNG")
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages", json={"text": str(d)})
+        r = client.post(f"/api/sessions/{tid}/doc/intake", json={"text": str(d)})
+        assert r.status_code == 200
+        assert r.json()["kicked"] is True  # 纯路径 → 服务端直接起抽取轮
         self._wait_idle(client, tid)
 
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
         m = vals.get("doc_manifest")
         assert m and len(m["docs"]) == 2  # png 被白名单过滤
-        texts = [str(getattr(msg, "content", msg)) for msg in vals.get("messages") or []]
-        assert any("已展开目录" in t for t in texts)
+        notices_text = " ".join(str(n.get("text") or "") for n in vals.get("notices") or [])
+        assert "已展开目录" in notices_text
 
     def test_windows_path_on_posix_gets_explicit_hint(self, client):
-        """Windows 盘符路径出现在非 Windows 服务 → 明确提示而不是静默当文本。"""
+        """Windows 盘符路径出现在非 Windows 服务 → 422 + 明确提示而不是静默。"""
         import os
 
         if os.name == "nt":
             pytest.skip("仅验证非 Windows 服务上的跨系统提示")
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(
-            f"/api/sessions/{tid}/messages",
+        r = client.post(
+            f"/api/sessions/{tid}/doc/intake",
             json={"text": r"需求文档位于 D:\test_cases\BR20261009012\需求 目录下"},
         )
-        self._wait_idle(client, tid)
-
+        assert r.status_code == 422
+        detail = r.json()["detail"]
+        assert "非 Windows 系统" in detail and "D:\\test_cases" in detail
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
         assert not vals.get("doc_manifest")
-        texts = [
-            str(m.get("content") if isinstance(m, dict) else getattr(m, "content", m))
-            for m in vals.get("messages") or []
-        ]
-        assert any("非 Windows 系统" in t and "D:\\test_cases" in t for t in texts)
 
 
 class TestAgentAnalyzeMode:
@@ -1037,11 +1032,16 @@ class TestAgentAnalyzeMode:
             calls["provider"] = provider
             return self._payload()
 
-        monkeypatch.setattr("devflow.doc_agent.analyze_docs", fake_analyze)
+        monkeypatch.setattr("devflow.doc_intake.analyze_docs", fake_analyze)
 
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages", json={"text": str(d / "接口.md")})
+        r = client.post(f"/api/sessions/{tid}/doc/intake",
+                        json={"text": str(d / "接口.md")})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["mode"] == "agent" and body["provider"] == "opencode"
+        assert body["kicked"] is True  # 纯路径载入：直接起轮奔赴需求确认门禁
         self._wait_idle(client, tid)
 
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
@@ -1053,11 +1053,14 @@ class TestAgentAnalyzeMode:
         assert cat and cat.get("mode") == "agent" and cat.get("provider") == "opencode"
         assert cat["source_paths"] == [str(d / "接口.md")]
         assert vals.get("doc_index_extracted") is True
-        texts = [
+        # 回执走 notices 渠道，不进对话消息
+        notices_text = " ".join(str(n.get("text") or "") for n in vals.get("notices") or [])
+        assert "opencode" in notices_text and "读取并分析" in notices_text
+        msgs_text = " ".join(
             str(m.get("content") if isinstance(m, dict) else getattr(m, "content", m))
             for m in vals.get("messages") or []
-        ]
-        assert any("opencode" in t and "读取并分析" in t for t in texts)
+        )
+        assert "读取并分析" not in msgs_text
         assert calls["provider"] == "opencode"
 
     def test_agent_failure_falls_back_to_local(self, client, tmp_path, monkeypatch):
@@ -1071,22 +1074,22 @@ class TestAgentAnalyzeMode:
         async def fake_analyze(paths, provider=None):
             raise RuntimeError("pi 未登录")
 
-        monkeypatch.setattr("devflow.doc_agent.analyze_docs", fake_analyze)
+        monkeypatch.setattr("devflow.doc_intake.analyze_docs", fake_analyze)
 
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages", json={"text": str(d / "需求.md")})
+        r = client.post(f"/api/sessions/{tid}/doc/intake",
+                        json={"text": str(d / "需求.md")})
+        assert r.status_code == 200
+        assert r.json()["mode"] == "manifest"  # 回退本地 manifest 形态
         self._wait_idle(client, tid)
 
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
         cat = vals.get("doc_manifest")
-        assert cat and cat.get("mode") != "agent"  # 回退本地 manifest 形态
+        assert cat and cat.get("mode") != "agent"
         assert cat.get("chapters")  # 本地切章成功
-        texts = [
-            str(m.get("content") if isinstance(m, dict) else getattr(m, "content", m))
-            for m in vals.get("messages") or []
-        ]
-        assert any("已回退本地解析" in t for t in texts)
+        notices_text = " ".join(str(n.get("text") or "") for n in vals.get("notices") or [])
+        assert "已回退本地解析" in notices_text
 
     def test_agent_prompt_reaches_handoff_with_source_paths(self, tmp_path):
         """agent 目录（无切片）→ handoff prompt 带原始语料路径供执行器回查。"""
@@ -1133,7 +1136,6 @@ class TestAgentCorpusBudget:
         raise AssertionError("会话运行超过 30s 仍未空闲")
 
     def test_over_budget_falls_back_to_local_with_note(self, client, tmp_path, monkeypatch):
-        import web.server as ws
         from devflow.config import settings as _s
 
         d = tmp_path / "bigdocs"
@@ -1148,11 +1150,13 @@ class TestAgentCorpusBudget:
             called["ran"] = True
             return {"files": []}
 
-        monkeypatch.setattr("devflow.doc_agent.analyze_docs", fake_analyze)
+        monkeypatch.setattr("devflow.doc_intake.analyze_docs", fake_analyze)
 
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages", json={"text": str(big)})
+        r = client.post(f"/api/sessions/{tid}/doc/intake", json={"text": str(big)})
+        assert r.status_code == 200
+        assert r.json()["mode"] == "manifest"  # 回落本地 manifest
         self._wait_idle(client, tid)
 
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
@@ -1160,11 +1164,8 @@ class TestAgentCorpusBudget:
         assert cat and cat.get("mode") != "agent"  # 回落本地 manifest
         assert cat.get("chapters")
         assert called == {}  # agent 未被调用
-        texts = [
-            str(m.get("content") if isinstance(m, dict) else getattr(m, "content", m))
-            for m in vals.get("messages") or []
-        ]
-        assert any("超出 agent 分析预算" in t and "分章抽取" in t for t in texts)
+        notices_text = " ".join(str(n.get("text") or "") for n in vals.get("notices") or [])
+        assert "超出 agent 分析预算" in notices_text and "分章抽取" in notices_text
 
     def test_within_budget_notice_shows_corpus_size(self, client, tmp_path, monkeypatch):
         from devflow.config import settings as _s
@@ -1178,20 +1179,19 @@ class TestAgentCorpusBudget:
         async def fake_analyze(paths, provider=None):
             return {"files": [{"path": str(f), "summary": "s"}], "apis": [], "models": []}
 
-        monkeypatch.setattr("devflow.doc_agent.analyze_docs", fake_analyze)
+        monkeypatch.setattr("devflow.doc_intake.analyze_docs", fake_analyze)
 
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages", json={"text": str(f)})
+        r = client.post(f"/api/sessions/{tid}/doc/intake", json={"text": str(f)})
+        assert r.status_code == 200
+        assert r.json()["mode"] == "agent"
         self._wait_idle(client, tid)
 
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
         assert (vals.get("doc_manifest") or {}).get("mode") == "agent"
-        texts = [
-            str(m.get("content") if isinstance(m, dict) else getattr(m, "content", m))
-            for m in vals.get("messages") or []
-        ]
-        assert any("语料约" in t and "opencode" in t for t in texts)
+        notices_text = " ".join(str(n.get("text") or "") for n in vals.get("notices") or [])
+        assert "语料约" in notices_text and "opencode" in notices_text
 
 
 class TestSpacePathIngestion:
@@ -1214,48 +1214,45 @@ class TestSpacePathIngestion:
         (d / "接口.md").write_text("## POST /api/login 登录\n入参：账号密码\n", encoding="utf-8")
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages",
-                    json={"text": f"需求文档位于 {d} 目录下，请分析"})
+        r = client.post(
+            f"/api/sessions/{tid}/doc/intake",
+            json={"text": f"需求文档位于 {d} 目录下，请分析"},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["summary"]["docs"] == 2
+        assert str(d) in body["consumed"]  # 扫描兜底还原了带空格的完整目录
+        assert "需求文档位于" in body["residual"] and str(d) not in body["residual"]
+        notices = " ".join(n["text"] for n in body["notices"])
+        assert "已展开目录" in notices
+        assert "未找到已忽略" not in notices
+        # 残余正文非空：不自动起轮，由前端按普通消息发送（此处发掉验证链路）
+        assert body["kicked"] is False
+        client.post(f"/api/sessions/{tid}/messages", json={"text": body["residual"]})
         self._wait_idle(client, tid)
-
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
-        m = vals.get("doc_manifest")
-        assert m and len(m["docs"]) == 2
-        texts = [
-            str(msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", msg))
-            for msg in vals.get("messages") or []
-        ]
-        assert any("已展开目录" in t for t in texts)
-        assert not any("简单描述" in t for t in texts)
-        assert not any("不存在" in t and "已忽略" in t for t in texts)
+        assert vals.get("doc_manifest")
 
-    def test_unrecognized_path_gets_actionable_note(self, client):
-        """只有文件名没有路径分隔符 → 识别不到，给「引号/上传」指引而非静默。"""
+    def test_unrecognized_path_intake_rejected_with_guidance(self, client):
+        """只有文件名没有路径分隔符 → 422 + 「引号/上传」指引而非静默。"""
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages",
-                    json={"text": "参考 需求.md 这个文件（路径没给全）"})
-        self._wait_idle(client, tid)
-
+        r = client.post(
+            f"/api/sessions/{tid}/doc/intake",
+            json={"text": "参考 需求.md 这个文件（路径没给全）"},
+        )
+        assert r.status_code == 422
+        assert "引号" in r.json()["detail"] and "上传" in r.json()["detail"]
         vals = client.get(f"/api/sessions/{tid}").json()["values"]
         assert not vals.get("doc_manifest")
-        texts = [
-            str(msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", msg))
-            for msg in vals.get("messages") or []
-        ]
-        assert any("疑似文档路径" in t and "引号" in t for t in texts)
 
-    def test_missing_dir_note_mentions_quoting_and_upload(self, client):
+    def test_missing_dir_intake_rejected_mentioning_quoting_and_upload(self, client):
         tid = f"w-{uuid.uuid4().hex[:8]}"
         assert client.post("/api/sessions", json={"thread_id": tid}).status_code == 200
-        client.post(f"/api/sessions/{tid}/messages",
-                    json={"text": "需求文档在 /no/such 目录下"})
-        self._wait_idle(client, tid)
-
-        vals = client.get(f"/api/sessions/{tid}").json()["values"]
-        assert not vals.get("doc_manifest")
-        texts = [
-            str(msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", msg))
-            for msg in vals.get("messages") or []
-        ]
-        assert any("引号" in t and "上传" in t for t in texts)
+        r = client.post(
+            f"/api/sessions/{tid}/doc/intake",
+            json={"text": "需求文档在 /no/such 目录下"},
+        )
+        assert r.status_code == 422
+        detail = r.json()["detail"]
+        assert "引号" in detail and "上传" in detail and "/no/such" in detail

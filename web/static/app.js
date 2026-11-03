@@ -23,6 +23,10 @@ const S = {
   stopped: false,           // 流程被用户终止停在半途（服务端 resumable）：composer 显示「⏵ 继续」
   stopping: false,          // 已请求终止、等 stopped 事件落地的过渡态
   stopSeen: false,          // 本轮 run 收到过 stopped 事件（stream_end 时定性用）
+  hasDocs: false,           // 会话已挂文档目录：不再提示「载入文档集」chip
+  noticeIds: new Set(),     // 已渲染的通知 id：实时事件与会话回放各来一份，按 id 去重
+  docChipDismissed: "",     // 用户选「仍按文本发送」时的原文：同文本不再重复弹 chip
+  intaking: false,          // /doc/intake 进行中：挡住重复提交
   lib: { root: "", tree: [], exists: true, search: "",       // TC-CHECKLIST 浏览抽屉数据（/api/library 全量缓存）
          tab: "checklist", cases: [], threads: [], casesRoot: "" }, // 用例库页签（/api/case-library）
 };
@@ -314,6 +318,87 @@ function addSysLine(text, tone) {
   d.appendChild(h("span", "mono", text));
   feedAppend(d);
   return d;
+}
+
+/* ── 通知（notice）：载入回执 / 跳过清单 / 跨系统提示等非对话信息 ──
+   服务端不把这类内容写进对话消息（LLM 看不到），经 state.notices 持久 +
+   SSE notice 事件实时推送；两个渠道各来一份，按 notice.id 去重 */
+function addNotice(n) {
+  if (!n || !n.text) return;
+  if (n.id) {
+    if (S.noticeIds.has(n.id)) return;
+    S.noticeIds.add(n.id);
+  }
+  addSysLine((n.level === "warn" ? "⚠ " : "ⓘ ") + n.text, n.level === "warn" ? "warn" : "ok");
+}
+
+/* ── 文档路径确认 chip ─────────────────────────────────
+   服务端不再从聊天文本猜「贴路径 = 要载入文档」的意图（旧自动识别已移除）：
+   这里只用一个便宜的启发式提议 chip，载不载由用户点选——误报代价是点一下
+   「仍按文本发送」，不会误伤正文；漏报仍可用 ⇪ 按钮上传文档。 */
+const DOC_EXT_HINT_RE = /\.(md|markdown|txt|docx|json)(?![\w])/i;
+const PATH_START_HINT_RE = /(^|[\s"'“”「『（(])(?:\/|~\/|\.\/|\.\.\/|[A-Za-z]:[\\/]|\\\\)/;
+
+function looksLikePathMention(text) {
+  return DOC_EXT_HINT_RE.test(text) || PATH_START_HINT_RE.test(text);
+}
+
+function updateDocChip() {
+  const text = $("chatInput").value.trim();
+  const show = !!S.tid && !S.hasDocs && !S.running && !S.gate && !S.stopped && !S.intaking
+    && !!text && text !== S.docChipDismissed
+    && looksLikePathMention(text);
+  $("docChip").classList.toggle("hidden", !show);
+}
+
+/* 「载入文档集」：调显式摄入端点；成功后剥掉已处理路径、残余正文按普通消息发送 */
+async function docIntakeFlow() {
+  const text = $("chatInput").value.trim();
+  if (!text || !S.tid || S.running || S.gate || S.stopped || S.intaking) return;
+  S.intaking = true;
+  $("docChip").classList.add("pending");
+  try {
+    const resp = await fetch(`/api/sessions/${S.tid}/doc/intake`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    if (resp.status === 409 || resp.status === 422) {
+      let detail = "";
+      try { detail = (await resp.json()).detail || ""; } catch { /* 忽略 */ }
+      toast(resp.status === 409 ? "现在不能载入文档" : "未能载入文档", detail || "服务返回错误", "err");
+      return;  // chip 保留：可改路径重试，或「仍按文本发送」
+    }
+    if (!resp.ok) {
+      toast(`载入失败（HTTP ${resp.status}）`, "服务返回错误", "err");
+      return;
+    }
+    const r = await resp.json();
+    S.hasDocs = true;
+    S.docChipDismissed = "";
+    $("chatInput").value = ""; autoresize();
+    (r.notices || []).forEach(addNotice);
+    toast("已载入文档集", `${(r.summary || {}).docs || 0} 份文档 · ${(r.summary || {}).apis || 0} 接口 · ${(r.summary || {}).models || 0} 模型`);
+    const residual = String(r.residual || "").trim();
+    if (residual) {
+      addUserMsg(residual);
+      setRunning(true);
+      startRun({ op: "message", text: residual });
+    } else if (r.kicked) {
+      // 纯路径消息：服务端已直接启动抽取轮，挂 SSE 接进度即可
+      setRunning(true);
+      attachEvents();
+      addDivider("已载入文档集 · 开始抽取需求", null, true);
+    } else {
+      updateComposer();
+    }
+  } catch (err) {
+    toast("连接中断", "与服务器的通信失败，请检查服务是否在运行", "err");
+  } finally {
+    S.intaking = false;
+    $("docChip").classList.remove("pending");
+    updateDocChip();
+  }
 }
 function addAsk(items) {
   const card = h("div", "ask");
@@ -1382,6 +1467,7 @@ function setRunning(on) {
     $("composerTimer").textContent = "";
   }
   updateComposer();
+  updateDocChip();
 }
 
 function onEvent(e) {
@@ -1442,6 +1528,10 @@ function onEvent(e) {
       break;
     case "mode_choice":
       addModeChoice();
+      break;
+    case "notice":
+      // 非对话通知（载入回执/跳过清单/跨系统提示）：UI 渠道渲染，不进对话气泡
+      addNotice(e.notice);
       break;
     case "artifact":
       liveClearAll();
@@ -3107,9 +3197,13 @@ async function openSession(tid) {
     S.adoptSel = new Set();
     S.pendingDistill = null;
     S.distillPromptEl = null;
+    S.noticeIds = new Set();
+    S.docChipDismissed = "";
+    S.intaking = false;
     S.lastSeq = Number(snap.last_seq || 0);
     const vals = snap.values || {};
     S.req = vals.requirement || {};
+    S.hasDocs = !!vals.doc_manifest;
     // 先定模式与阶段：产物卡渲染依赖（测试卡的「＋ 添加用例」按阶段显隐）
     S.noCode = reqNoCode(vals.requirement);
     S.stage = snap.stage || "clarify";
@@ -3122,6 +3216,8 @@ async function openSession(tid) {
       if (m.id) S.msgIds.add(m.id);
       if (m.type === "human") addUserMsg(c, m.id); else addAiMsg(c, null, m.id);
     });
+    // 回放通知（载入回执/跳过清单等非对话信息，按 id 去重）
+    (vals.notices || []).forEach(addNotice);
     // 回放产物
     if (vals.code_context?.length) renderContextCard(vals.code_context);
     if (vals.logic_graph) renderGraphCard(vals.logic_graph);
@@ -3473,8 +3569,13 @@ function autoresize() {
 function sendChat() {
   const t = $("chatInput");
   const text = t.value.trim();
-  if (!text || S.running || S.gate || S.stopped) return;
+  if (!text || S.running || S.gate || S.stopped || S.intaking) return;
   if (!S.tid) { createAndStart(text); return; }  // 单一入口：无会话时发送 = 创建会话
+  // chip 在显（用户没选过「仍按文本发送」）：先走显式载入流程
+  if (!S.hasDocs && !$("docChip").classList.contains("hidden") && text !== S.docChipDismissed) {
+    docIntakeFlow();
+    return;
+  }
   t.value = ""; autoresize();
   addUserMsg(text);
   setRunning(true);
@@ -3559,6 +3660,7 @@ async function createAndStart(text) {
     localStorage.setItem("df-last-tid", thread_id);
     S.stage = "clarify";
     S.graph = null; S.report = null; S.gate = null;
+    S.hasDocs = false; S.noticeIds = new Set(); S.docChipDismissed = "";
     S.history = []; S.lastSeq = 0;
     $("chatInput").value = ""; autoresize();
     resetFeed();
@@ -3581,6 +3683,7 @@ function newSession() {
   S.tid = null; S.gate = null; S.graph = null; S.report = null; S.stage = "clarify";
   S.history = []; S.lastSeq = 0; S.pendingEdit = null;
   S.stopped = false; S.stopping = false; S.stopSeen = false;
+  S.hasDocs = false; S.noticeIds = new Set(); S.docChipDismissed = ""; S.intaking = false;
   localStorage.removeItem("df-last-tid");
   $("gateModal").classList.add("hidden");
   $("gatePill").classList.add("hidden");
@@ -4018,8 +4121,15 @@ function boot() {
   $("chatInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) { e.preventDefault(); composerAction(); }
   });
-  $("chatInput").addEventListener("input", () => { autoresize(); updateComposer(); });
+  $("chatInput").addEventListener("input", () => { autoresize(); updateComposer(); updateDocChip(); });
   $("btnSend").onclick = composerAction;
+
+  // 文档路径确认 chip：载入走显式摄入端点，「仍按文本发送」对同文本不再重复弹
+  $("btnDocIntake").onclick = () => docIntakeFlow();
+  $("btnDocAsText").onclick = () => {
+    S.docChipDismissed = $("chatInput").value.trim();
+    updateDocChip();
+  };
 
   // 门禁
   $("btnApprove").onclick = () => submitGate("approve", null);
