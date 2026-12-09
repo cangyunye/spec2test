@@ -1,5 +1,11 @@
 from .clarify import clarify_extract, clarify_validate, clarify_build_question
 from .compress import compress_messages
+from .env_review import (
+    env_check_node,
+    env_review_node,
+    env_review_payload,
+    route_after_env_review,
+)
 from .feature_split import feature_gate_node, feature_split_node
 from .graph_gen import graph_generate, graph_validate
 from .graph_review import graph_review_node, route_after_graph_review
@@ -19,6 +25,7 @@ from .requirement_review import (
     route_after_requirement_review,
 )
 from .review import review_node, route_after_review
+from .test_script import make_test_script_node, test_script_node
 from .test_run import (
     make_apply_code_node,
     make_test_run_node,
@@ -31,6 +38,10 @@ __all__ = [
     "clarify_validate",
     "clarify_build_question",
     "compress_messages",
+    "env_check_node",
+    "env_review_node",
+    "env_review_payload",
+    "route_after_env_review",
     "feature_split_node",
     "feature_gate_node",
     "graph_generate",
@@ -47,6 +58,8 @@ __all__ = [
     "make_test_gen_node",
     "make_apply_code_node",
     "make_test_run_node",
+    "make_test_script_node",
+    "test_script_node",
     "review_node",
     "route_after_review",
     "route_after_code_search",

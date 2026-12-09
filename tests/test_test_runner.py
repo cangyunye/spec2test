@@ -90,3 +90,75 @@ class TestRunPytest:
         rep = await run_pytest(tmp_path, paths=["tests"], timeout_sec=120)
         assert rep["executed"] is True
         assert rep["failed"] == 0
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 编码 / 环境变量 / 禁止事项（中文测试环境）
+# ═══════════════════════════════════════════════════════════════════
+
+class TestEncodingAndEnv:
+    @pytest.mark.asyncio
+    async def test_chinese_output_decoded_by_child_encoding(self, tmp_path):
+        """子进程被要求按 GBK 写中文（模拟代码页 936 的 Windows）：不能解成乱码。"""
+        _make_project(
+            tmp_path,
+            "import sys\n"
+            "def test_bad():\n"
+            "    sys.stdout.buffer.write('前置日志：中文输出'.encode('gbk'))\n"
+            "    sys.stdout.flush()\n"
+            "    assert 1 == 2, '数值不相等'\n",
+        )
+        # 被测输出是 GBK 字节，而解释器声称的编码仍是本机默认 → 对不上时兜底替换，不崩
+        rep = await run_pytest(tmp_path, timeout_sec=120, output_encoding="gbk")
+        assert rep["executed"] is True and rep["output_encoding"] == "gbk"
+        assert "前置日志：中文输出" in rep["logs"]
+        assert "数值不相等" in rep["failures"][0]["message"]  # junit 是 UTF-8，不受影响
+
+    @pytest.mark.asyncio
+    async def test_env_vars_reach_child(self, tmp_path):
+        _make_project(
+            tmp_path,
+            "import os\n\ndef test_env():\n"
+            "    assert os.environ.get('DEVFLOW_TEST_MARKER') == '标记值', os.environ.get('DEVFLOW_TEST_MARKER')\n",
+        )
+        missing = await run_pytest(tmp_path, timeout_sec=120)
+        assert missing["failed"] == 1
+        ok = await run_pytest(tmp_path, timeout_sec=120, env_vars={"DEVFLOW_TEST_MARKER": "标记值"})
+        assert ok["failed"] == 0 and ok["passed"] == 1
+
+    @pytest.mark.asyncio
+    async def test_output_encoding_follows_pythonioencoding(self, tmp_path):
+        """环境变量里指定了 PYTHONIOENCODING：探测到的就是子进程实际会用的编码。"""
+        _make_project(tmp_path, "def test_ok():\n    assert True\n")
+        rep = await run_pytest(tmp_path, timeout_sec=120, env_vars={"PYTHONIOENCODING": "gbk"})
+        assert rep["executed"] is True and rep["output_encoding"] == "gbk"
+
+    @pytest.mark.asyncio
+    async def test_banned_interpreter_refused(self, tmp_path):
+        """解释器命中档案禁止工具：不起进程，executed=False 并说明原因。"""
+        _make_project(tmp_path, "def test_ok():\n    assert True\n")
+        rep = await run_pytest(
+            tmp_path, timeout_sec=60,
+            python_exe="C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+            profile={"banned_tools": ["powershell"]},
+        )
+        assert rep["executed"] is False and "禁止调用" in (rep["error"] or "")
+        allowed = await run_pytest(tmp_path, timeout_sec=60, profile={"banned_tools": ["pwsh"]})
+        assert allowed["executed"] is True
+
+    @pytest.mark.asyncio
+    async def test_probe_failure_falls_back_to_utf8(self, tmp_path, monkeypatch):
+        _make_project(tmp_path, "def test_ok():\n    assert True\n")
+
+        async def boom(*a, **k):
+            raise OSError("probe failed")
+
+        monkeypatch.setattr("devflow.test_runner._probe_stdout_encoding", boom)
+        rep = await run_pytest(tmp_path, timeout_sec=120)
+        assert rep["executed"] is True and rep["output_encoding"] == "utf-8"
+
+    @pytest.mark.asyncio
+    async def test_missing_interpreter_error(self, tmp_path):
+        _make_project(tmp_path, "def test_ok():\n    assert True\n")
+        rep = await run_pytest(tmp_path, python_exe=str(tmp_path / "no-such-python"), timeout_sec=60)
+        assert rep["executed"] is False and "无法启动" in (rep["error"] or "")

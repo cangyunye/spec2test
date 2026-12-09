@@ -84,3 +84,55 @@ def _isolate_global_state(tmp_path, monkeypatch):
     reset_all_default_breakers()
     reset_default_token_budget()
     reset_model_cache()
+
+
+@pytest.fixture
+def make_git_repo(tmp_path):
+    """造一个带初始提交的临时 git 仓库（编码守卫 / 变更范围类用例共用）。
+
+    隔离全局与系统 git 配置（autocrlf / safe.directory 等不干扰），无 git 时跳过。
+    用法：repo = make_git_repo({"a.py": b"x = 1\n"})；
+          repo.root / repo.git("diff", "--name-only") / repo.write("a.py", b"...")。
+    """
+    import subprocess
+    from types import SimpleNamespace
+
+    if shutil.which("git") is None:
+        pytest.skip("git 未安装")
+
+    def _make(files: dict[str, bytes], *, message: str = "init") -> SimpleNamespace:
+        root = tmp_path / "repo"
+        root.mkdir(exist_ok=True)
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_AUTHOR_NAME": "devflow-test",
+            "GIT_AUTHOR_EMAIL": "devflow-test@example.com",
+            "GIT_COMMITTER_NAME": "devflow-test",
+            "GIT_COMMITTER_EMAIL": "devflow-test@example.com",
+        }
+
+        def git(*args: str) -> str:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "-c", "core.quotepath=false", *args],
+                check=True, capture_output=True, env=env,
+            )
+            return proc.stdout.decode("utf-8", errors="replace")
+
+        def write(rel: str, data: bytes) -> None:
+            f = root / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data)
+
+        def read(rel: str) -> bytes:
+            return (root / rel).read_bytes()
+
+        for rel, data in files.items():
+            write(rel, data)
+        git("init", "-q")
+        git("add", "-A")
+        git("commit", "-q", "-m", message)
+        return SimpleNamespace(root=root, git=git, write=write, read=read)
+
+    return _make

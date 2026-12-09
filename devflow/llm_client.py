@@ -73,6 +73,20 @@ _MOCK_DEMO_REQUIREMENT: dict[str, Any] = {
 
 # Mock 兜底用的测试设计模板（response_type=test_design）：按系统化设计策略
 # 产出 正向/边界值/反向 三类演示用例，保证无 Key 演示模式下用例表有完整结构。
+_MOCK_DEMO_SCRIPT = """\"\"\"Mock 演示：devflow 生成的自动化测试脚本（真实模型会按用例写断言）。\"\"\"
+import pytest
+
+
+def test_tc_001():
+    # 正向路径（演示数据）：真实模型会按用例步骤与预期生成断言
+    assert True
+
+
+def test_tc_002():
+    pytest.skip("mock 演示：边界/异常场景需接入真实模型后生成")
+"""
+
+
 _MOCK_DEMO_TEST_DESIGN: dict[str, Any] = {
     "overview": "Mock 演示：围绕需求要点设计端到端测试场景（功能优先，正向/反向/边界结合）。",
     "scenarios": [
@@ -297,6 +311,13 @@ class _MockStructured:
             def model_dump(self, mode: str = "python") -> dict[str, Any]:
                 return json.loads(json.dumps(_MOCK_DEMO_TEST_DESIGN, ensure_ascii=False))
 
+        class _ScriptMocker:
+            def model_dump(self, mode: str = "python") -> dict[str, Any]:
+                return {
+                    "files": [{"path": "test_generated.py", "content": _MOCK_DEMO_SCRIPT}],
+                    "notes": ["mock 演示脚本：真实模型会按用例生成断言"],
+                }
+
         # 先按「任务提示词的固定身份串」精确分派：需求抽取是默认档，但它和制图共享
         # 环境词（如提示词里出现「制图」二字），按关键词猜会被抢答，必须显式识别。
         if "严谨的需求分析师" in joined:
@@ -304,6 +325,10 @@ class _MockStructured:
         # 中英文关键词都匹配（test_design 提示词含"测试架构师"，须先于制图分支判断）
         if "测试架构师" in joined:
             return _TestDesignMocker()
+        # 用例 → 自动化脚本（test_script 节点）：身份串是「测试自动化工程师」，
+        # 必须先于下面的「logic/graph」关键词判断（提示词里含「项目根」等词不会误命中）
+        if "测试自动化工程师" in joined:
+            return _ScriptMocker()
         # 按图种类分派（种类特征串检查须先于通用制图关键词）
         typed = _mock_graph_payload(joined)
         if typed is not None:

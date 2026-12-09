@@ -338,6 +338,20 @@ class Settings:
         self.APPLY_CODE_ENABLED: bool = os.getenv(
             "APPLY_CODE_ENABLED", "1"
         ).strip().lower() not in ("0", "false", "no", "off")
+        # ── 测试环境档案（env profile）+ 环境预检 ─────────────
+        # 关闭 = 回到旧行为：不预检、不弹环境门禁（排查问题 / 过渡期用）
+        self.ENV_REVIEW_ENABLED: bool = os.getenv(
+            "ENV_REVIEW_ENABLED", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
+        # 预检是否逐个工具取版本号（多起若干子进程，约零点几秒）
+        self.ENV_PREFLIGHT_VERSIONS: bool = os.getenv(
+            "ENV_PREFLIGHT_VERSIONS", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
+        # 就地改写型 agent（pi）跑完后的编码守卫：GBK 等非 UTF-8 文件被转码的按原编码写回，
+        # 中文被替换成 U+FFFD 等不可恢复的还原改写前内容。排查问题时可关
+        self.ENCODING_GUARD_ENABLED: bool = os.getenv(
+            "ENCODING_GUARD_ENABLED", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
         self.TEST_RUN_ENABLED: bool = os.getenv(
             "TEST_RUN_ENABLED", "1"
         ).strip().lower() not in ("0", "false", "no", "off")
@@ -345,6 +359,11 @@ class Settings:
         self.TEST_RUN_TIMEOUT_SEC: int = int(os.getenv("TEST_RUN_TIMEOUT_SEC", "300"))
         # 测试连续失败时自动回 code_gen 修复的最大轮数；超出后带失败报告进人工验收
         self.TEST_RUN_MAX_FIX_ROUNDS: int = int(os.getenv("TEST_RUN_MAX_FIX_ROUNDS", "2"))
+        # 用例设计完成后按测试环境生成可执行 pytest 套件（本机执行 / 远程打包交付）。
+        # 生成失败如实记录并退回「跑项目现有测试」，不会伪造脚本
+        self.TEST_SCRIPT_GEN_ENABLED: bool = os.getenv(
+            "TEST_SCRIPT_GEN_ENABLED", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
         # 限定 pytest 收集范围（逗号分隔相对路径）；留空 = 整个项目
         self.TEST_RUN_PATHS: list[str] = [
             s.strip() for s in os.getenv("TEST_RUN_PATHS", "").split(",") if s.strip()

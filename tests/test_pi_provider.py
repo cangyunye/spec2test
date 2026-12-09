@@ -259,3 +259,92 @@ def test_install_pi_manual_when_npm_missing(monkeypatch):
     monkeypatch.setattr("devflow.doctor.shutil.which", lambda x: None)
     console = Console(file=StringIO(), force_terminal=False)
     assert install_pi(console) == "manual"
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 编码：GBK 文件读取不失真 + agent 就地改写后的编码守卫
+# ═══════════════════════════════════════════════════════════════════
+
+def test_read_file_keeps_gbk_chinese(tmp_path: Path):
+    """旧实现 utf-8+replace 会把 GBK 中文全读成 U+FFFD，整文件回写即改坏原文件。"""
+    (tmp_path / "a.bat").write_bytes("echo 你好\r\n".encode("gbk"))
+    assert PiEditProvider._read_file(str(tmp_path), "a.bat") == "echo 你好\r\n"
+    (tmp_path / "bin.dat").write_bytes(b"\x81\x30\x81")
+    assert PiEditProvider._read_file(str(tmp_path), "bin.dat") is None  # 不安全就不读
+    assert PiEditProvider._read_file(str(tmp_path), "missing.py") is None
+
+
+def _gbk_change(path: str, content_after: str | None = None) -> dict:
+    return {"file_path": path, "action": "update", "diff_unified": "",
+            "content_after": content_after, "in_place": True}
+
+
+@pytest.mark.asyncio
+async def test_guard_reencodes_utf8_back_to_gbk(make_git_repo):
+    """干净文件被 agent 整体转成 UTF-8：文本还在，按原 GBK 写回，改动保留。"""
+    repo = make_git_repo({"cfg.ini": "名称=旧值\r\n".encode("gbk")})
+    repo.write("cfg.ini", "名称=新值\r\n".encode("utf-8"))  # 模拟 agent 转码写入
+    p = PiEditProvider(bin_path="pi")
+    changes = [_gbk_change("cfg.ini")]
+    notes = await p._guard_encodings(str(repo.root), changes, {})
+    assert repo.read("cfg.ini") == "名称=新值\r\n".encode("gbk")
+    assert [n["action"] for n in notes] == ["repaired"] and "GBK" in notes[0]["detail"]
+    assert len(changes) == 1 and changes[0]["content_after"] == "名称=新值\r\n"
+
+
+@pytest.mark.asyncio
+async def test_guard_restores_file_with_replacement_chars(make_git_repo):
+    """中文被替换成 U+FFFD（不可恢复）：还原 HEAD，改动从变更集剔除。"""
+    original = "echo 你好\r\n".encode("gbk")
+    repo = make_git_repo({"run.bat": original})
+    repo.write("run.bat", original.decode("utf-8", errors="replace").encode("utf-8"))
+    changes = [_gbk_change("run.bat")]
+    notes = await PiEditProvider(bin_path="pi")._guard_encodings(str(repo.root), changes, {})
+    assert repo.read("run.bat") == original
+    assert changes == []  # 坏内容不进落盘环节
+    assert notes[0]["action"] == "restored" and notes[0]["kind"] == "corrupted"
+
+
+@pytest.mark.asyncio
+async def test_guard_restores_dirty_file_from_snapshot_not_head(make_git_repo):
+    """pi 运行前就 dirty 的文件：还原到快照（用户未提交的改动），绝不能用 HEAD 覆盖。"""
+    repo = make_git_repo({"a.py": "v = 1\n".encode("gbk")})
+    user_bytes = "v = 2  # 用户未提交\n".encode("gbk")
+    repo.write("a.py", user_bytes)
+    snapshot = PiEditProvider._snapshot_dirty(str(repo.root), " M a.py\n")
+    assert snapshot == {"a.py": user_bytes}
+    repo.write("a.py", user_bytes.decode("utf-8", errors="replace").encode("utf-8"))
+    changes = [_gbk_change("a.py")]
+    await PiEditProvider(bin_path="pi")._guard_encodings(str(repo.root), changes, snapshot)
+    assert repo.read("a.py") == user_bytes
+    assert changes == []
+
+
+@pytest.mark.asyncio
+async def test_guard_restores_crlf_line_endings(make_git_repo):
+    repo = make_git_repo({"s.bat": b"@echo off\r\nrem a\r\n"})
+    repo.write("s.bat", b"@echo on\nrem a\n")  # agent 把 CRLF 统一成了 LF
+    changes = [_gbk_change("s.bat")]
+    notes = await PiEditProvider(bin_path="pi")._guard_encodings(str(repo.root), changes, {})
+    assert repo.read("s.bat") == b"@echo on\r\nrem a\r\n"
+    assert notes[0]["kind"] == "newlines_changed" and len(changes) == 1
+
+
+@pytest.mark.asyncio
+async def test_guard_leaves_healthy_changes_alone(make_git_repo):
+    repo = make_git_repo({"utf.py": "中文\n".encode("utf-8"), "gbk.py": "中文\n".encode("gbk")})
+    repo.write("utf.py", "中文改\n".encode("utf-8"))
+    repo.write("gbk.py", "中文改\n".encode("gbk"))
+    changes = [_gbk_change("utf.py"), _gbk_change("gbk.py")]
+    assert await PiEditProvider(bin_path="pi")._guard_encodings(str(repo.root), changes, {}) == []
+    assert len(changes) == 2
+
+
+@pytest.mark.asyncio
+async def test_guard_skips_new_and_untracked(make_git_repo):
+    """新建 / 未入库文件没有基线可比：不处理、不报错。"""
+    repo = make_git_repo({"a.py": b"x = 1\n"})
+    repo.write("new.py", "中文".encode("utf-8"))
+    changes = [{"file_path": "new.py", "action": "create", "content_after": "中文"}]
+    assert await PiEditProvider(bin_path="pi")._guard_encodings(str(repo.root), changes, {}) == []
+    assert len(changes) == 1

@@ -717,8 +717,12 @@ def build_feature_design_prompt(
     doc_manifest: dict[str, Any] | None = None,
     doc_slice_max_chars: int | None = None,
     doc_slice_max_count: int | None = None,
+    env_guidance: str | None = None,
 ) -> str:
     """单功能点派发 prompt（opencode run / pi -p 技能执行器共用，契约单点维护）。
+
+    env_guidance：测试环境档案的指导文本（平台 / 自动化模式 / 操作方式 / 数据库 /
+    变更文件 / 编码口径 / 禁止事项），每个功能点的派发都带上——用例可不可执行取决于它。
 
     派发时显式传 SKILL.md 绝对路径并要求先完整读取；产出走 SKILL_ENVELOPE 契约。
     doc_manifest 非空时把功能点 doc_refs 解析为「引用 + 原文切片」注入 handoff
@@ -765,6 +769,9 @@ def build_feature_design_prompt(
         for cl in checklists:
             label = cl.get("name") or cl.get("rel_dir") or "业务清单"
             lines.append(f"- [{label}] {str(cl.get('content', ''))[:1500]}")
+    if env_guidance and env_guidance.strip():
+        lines.append("")
+        lines.append(env_guidance.strip())
     if doc_manifest is not None and refs and any(refs.values()):
         from .config import settings
 

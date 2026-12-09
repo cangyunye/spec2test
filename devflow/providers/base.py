@@ -195,6 +195,7 @@ class TestGenProvider(CodeProvider, ABC):
         feature: dict[str, Any] | None = None,
         skill_paths: list[str] | None = None,
         doc_manifest: dict[str, Any] | None = None,
+        env_guidance: str | None = None,
     ) -> TestReport:
         """生成针对 target_symbols 的测试并运行，返回完整测试报告。
 
@@ -208,4 +209,7 @@ class TestGenProvider(CodeProvider, ABC):
                      None/[] = 不走技能，按 prompt 注入执行
         doc_manifest: 文档目录层（doc_index 产物）。feature.doc_refs 会被解析为
                      「引用 + 原文切片」注入派发上下文；None = 会话未挂文档目录
+        env_guidance: 测试环境档案的指导文本（testenv.render_env_guidance 产出）——平台 /
+                     部署形态 / 操作方式 / 数据库 / 变更文件 / 编码口径 / 禁止事项，
+                     是用例「可执行」的前提；None = 会话没有环境信息
         """

@@ -198,6 +198,8 @@ class GlobalState(TypedDict, total=False):
     logic_graph: Optional[LogicGraph]
     code_changes: list[CodeChange]           # 阶段三才会有
     test_report: Optional[dict[str, Any]]    # 阶段三才会有
+    test_scripts: Optional[dict[str, Any]]   # 按测试环境生成的自动化测试脚本：
+                                             # {generated, mode, dir, files, runners, notes, reason, error}
     code_apply: Optional[dict[str, Any]]     # diff 落盘结果 {applied, files, backup_dir, reason}
     checklist_route: Optional[dict[str, Any]]   # 清单路由结果 {root, candidates, status?, business_count?, decision?, selected?}；门禁恢复重放数据源
     checklist_context: Optional[dict[str, Any]]  # 确认后加载的清单 {root, checklists: [{rel_dir, name, content}]}，注入测试设计
@@ -210,6 +212,12 @@ class GlobalState(TypedDict, total=False):
     doc_manifest: Optional[dict[str, Any]]   # 文档目录层（大文档集）：目录+ID+行号坐标；章节正文留磁盘不进 state
     doc_index_extracted: bool                # 分章 clarify 是否已对 manifest 跑过逐章抽取（只跑一次）
     doc_source_paths: list[str]              # agent 分析模式的原始语料路径（handoff 时供执行器按路径回查）
+    env_profile: Optional[dict[str, Any]]    # 测试环境档案（平台/连接/部署形态/组件/数据库/变更范围/工具链/禁止事项/编码）；
+                                             # 用户事实，跨轮累积、回退不清（同 requirement）
+    env_preflight: Optional[dict[str, Any]]  # 最近一次环境预检报告（检查项 + 探测结果 + 缓存指纹）；None = 未跑 / 需重跑
+    env_confirmed: bool                      # 环境门禁已处理（confirm / skip / 关闭环节时的放行标记）
+    env_decision: Optional[str]              # 环境门禁决策：confirm / skip / recheck / auto / disabled
+    env_errors: list[str]                    # 环境门禁上改出的非法值清单（非空 → 带着错误重新弹门禁）
     notices: list[dict[str, Any]]            # 面向用户的非对话通知（载入回执/引导提示）：UI 渠道，
                                              # 不进 messages——LLM 抽取与压缩永远不会看到它；
                                              # 条目 {id, level: info|warn, text, at}，web 经事件总线实时推送
@@ -221,6 +229,7 @@ class GlobalState(TypedDict, total=False):
     session_title: str                        # 会话名称：澄清阶段从主要功能生成（LLM 起名，失败退 project_context 截断）
     current_stage: StageType
     graph_type: Optional[str]                # 制图前门禁选定：flowchart/sequence/state/er/journey
+    skip_graph: bool                         # 用户在图种类门禁选择跳过制图：直接进清单路由+测试设计（仅需求模式）
     clarify_mode: Literal["normal", "brainstorm", "grill"]   # 澄清模式：普通列表 / 头脑风暴 / 拷问
     clarify_mode_prompt: bool                # 首轮追问后弹「头脑风暴 / 拷问」选择卡（一次即收）
     missing_fields: list[str]                # 校验节点输出的缺失字段/错误

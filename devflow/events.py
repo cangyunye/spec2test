@@ -29,6 +29,8 @@ NODE_LABELS: dict[str, str] = {
     "graph_type_select": "选择图种类",
     "graph_generate": "逻辑制图",
     "graph_review": "制图评审",
+    "env_check": "环境预检",
+    "env_review": "环境确认",
     "code_search": "代码检索",
     "graph_render": "图表渲染",
     "code_gen": "代码生成",
@@ -38,6 +40,7 @@ NODE_LABELS: dict[str, str] = {
     "feature_split": "测试拆分",
     "feature_gate": "拆分确认",
     "test_gen": "测试设计",
+    "test_script": "自动化脚本",
     "test_run": "测试执行",
     "review": "人工验收",
     "dead_letter_drain": "错误归档",
@@ -149,6 +152,17 @@ def _events_for_update(node_name: str, update: Any) -> Iterator[dict[str, Any]]:
             yield {"type": "artifact", "kind": "code_changes", "payload": val}
         elif key == "test_report" and val:
             yield {"type": "artifact", "kind": "test_report", "payload": val}
+        elif key == "test_scripts" and isinstance(val, dict):
+            yield {"type": "artifact", "kind": "test_scripts", "payload": val}
+        elif key == "env_preflight" and isinstance(val, dict):
+            # 测试环境档案卡：预检报告 + 档案（同一笔更新里带档案时一并给出）
+            yield {"type": "artifact", "kind": "env",
+                   "payload": {"preflight": val, "profile": update.get("env_profile")}}
+        elif key == "notices" and isinstance(val, list):
+            # 节点写入的通知（如编码守卫动作）：前端按 notice.id 去重，重复推送无副作用
+            for notice in val:
+                if isinstance(notice, dict) and notice.get("id"):
+                    yield {"type": "notice", "notice": notice}
         elif key == "last_error" and val:
             err = val if isinstance(val, str) else str(val)
             yield {"type": "error", "error": err}

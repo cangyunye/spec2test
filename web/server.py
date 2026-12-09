@@ -127,7 +127,7 @@ def _clear_run_mark(tid: str) -> None:
 
 
 # interrupt 门禁节点：停在这些位置 = 等用户决策，重启后不自动跑
-_GATE_NODES = {"requirement_review", "graph_type_select", "graph_review",
+_GATE_NODES = {"requirement_review", "graph_type_select", "graph_review", "env_review",
                "checklist_route_gate", "feature_gate", "review"}
 
 
@@ -288,6 +288,7 @@ async def _events_gen(bus: RunBus, after: int):
 class CreateSession(BaseModel):
     thread_id: str | None = None
     set_fields: list[str] = []   # 等价 --set：["project_root=/workspace", ...]
+    set_env: list[str] = []      # 等价 --set-env：["platform=windows", "encoding=gbk", ...]
     doc_manifest: dict[str, Any] | None = None  # 文档目录层（POST /api/doc/index 的返回值）
 
 
@@ -326,6 +327,12 @@ def create_session(body: CreateSession) -> dict[str, Any]:
     state = initial_state()
     if body.set_fields:
         state["requirement"] = apply_assignments(state["requirement"], body.set_fields)
+    if getattr(body, "set_env", None):
+        # 测试环境档案预填（等价 CLI --set-env）：环境门禁按它跑预检
+        # （getattr：旧客户端 / 测试用的鸭子类型 body 可能没有这个字段）
+        from devflow.testenv import apply_env_assignments
+
+        state["env_profile"] = apply_env_assignments(state.get("env_profile"), body.set_env)
     if getattr(body, "doc_manifest", None):
         # 文档目录层：目录+坐标进 state，章节正文留磁盘（澄清阶段分章抽取）
         state["doc_manifest"] = body.doc_manifest
@@ -470,10 +477,14 @@ def graph_type_candidates(tid: str) -> dict[str, Any]:
         raise HTTPException(404, f"会话不存在或读取失败: {e}")
     vals = snap.values or {}
     from devflow.graph_types import suggest_graph_types
+    from devflow.schemas import has_project_code
 
+    req = vals.get("requirement") or {}
     return {
-        "candidates": suggest_graph_types(vals.get("requirement")),
+        "candidates": suggest_graph_types(req),
         "graph_type": vals.get("graph_type"),
+        # 跳过制图仅对未提供项目代码的会话开放（代码模式下游消费图结构）
+        "can_skip": not has_project_code(req),
         "pending": "graph_type_select" in list(snap.next or []),
     }
 
@@ -498,6 +509,28 @@ def requirement_review_payload_endpoint(tid: str) -> dict[str, Any]:
     return {
         **requirement_review_payload(vals),
         "pending": "requirement_review" in list(snap.next or []),
+    }
+
+
+@app.get("/api/sessions/{tid}/env-review")
+def env_review_payload_endpoint(tid: str) -> dict[str, Any]:
+    """测试环境门禁载荷：与 env_review 节点同源重算（读 state.env_profile / env_preflight）。
+
+    会话恢复时前端用它重放确认卡；pending=true 表示门禁仍在等待确认。
+    interrupt 载荷不落 checkpoint，所以这里按 state 重算（与 requirement_review 同法）。
+    """
+    if not _thread_exists(tid):
+        raise HTTPException(404, f"会话不存在: {tid}")
+    graph = build_graph_with_providers()
+    try:
+        snap = graph.get_state(_config(thread_id=tid))
+    except Exception as e:
+        raise HTTPException(404, f"会话不存在或读取失败: {e}")
+    from devflow.nodes import env_review_payload
+
+    return {
+        **env_review_payload(snap.values or {}),
+        "pending": "env_review" in list(snap.next or []),
     }
 
 
@@ -819,6 +852,27 @@ def export_session(tid: str, format: str = "md") -> Any:
     vals = graph.get_state(_config(thread_id=tid)).values or {}
     if format == "json":
         return _serialize_state(vals)  # FastAPI 自动 JSON 化
+    if format == "scripts":
+        # 自动化测试脚本包（pytest 套件 + 平台运行器 + README）：远程环境带走执行
+        import io
+        import zipfile
+        from urllib.parse import quote
+
+        scripts = vals.get("test_scripts") or {}
+        sdir = Path(str(scripts.get("dir") or ""))
+        if not scripts.get("generated") or not sdir.is_dir():
+            raise HTTPException(404, "本会话没有可下载的自动化脚本（未生成或已清理）")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in sorted(sdir.rglob("*")):
+                if f.is_file():
+                    zf.write(f, arcname=f"scripts/{f.relative_to(sdir).as_posix()}")
+        filename = f"casecraft-scripts-{tid}.zip"
+        return StreamingResponse(
+            iter([buf.getvalue()]),
+            media_type="application/zip",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+        )
     md = _build_export_md(vals)
     return _download(md, filename=f"devflow-{tid}.md", media_type="text/markdown")
 
@@ -939,6 +993,21 @@ def _build_export_md(vals: dict[str, Any]) -> str:
             lines += ["### 质量自检", ""]
             lines += [f"- {s}" for s in checks]
             lines.append("")
+    scripts = vals.get("test_scripts") or {}
+    if scripts:
+        lines += ["", "## 自动化测试脚本", ""]
+        if scripts.get("generated"):
+            lines += [
+                f"- 目录：`{scripts.get('dir')}`",
+                f"- 文件：{len(scripts.get('files') or [])} 个"
+                "（test_generated.py / conftest.py / run_tests.bat / run_tests.sh / README.md）",
+                "- 运行：Windows 执行 `run_tests.bat`；Linux / macOS 执行 `run_tests.sh`",
+            ]
+            notes = scripts.get("notes") or []
+            if notes:
+                lines += ["- 生成备注："] + [f"  - {n}" for n in notes]
+        else:
+            lines += [f"- 未生成：{scripts.get('reason') or scripts.get('error') or '未知原因'}"]
     return "\n".join(lines)
 
 
@@ -1232,11 +1301,92 @@ async def case_library_import(
             pass
 
 
+@app.post("/api/case-library/extract")
+async def case_library_extract(
+    file: UploadFile | None = File(None),
+    text: str = Form(""),
+) -> dict[str, Any]:
+    """用户自己写的用例 → AI 一次性整段解析为结构化用例表格（不落盘）。
+
+    输入二选一：上传 .docx/.txt/.md 文件，或直接粘贴文本（Excel 复制的表格、
+    聊天记录、markdown 均可）。只整理不创作：LLM 只提取输入里真实存在的用例；
+    mock 兜底/LLM 失败转 502（编造数据不能当解析结果），没解析出用例转 422。
+    返回的 cases 由前端渲染成勾选表格，勾选子集经 /register 登记入库、
+    经 /library/distill（直通 cases）归纳为清单。
+    """
+    import tempfile
+
+    from devflow.case_extract import extract_cases
+
+    content = ""
+    if file is not None and (file.filename or "").strip():
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in (".docx", ".txt", ".md"):
+            raise HTTPException(415, f"不支持的格式 {suffix}（仅 .docx / .txt / .md）")
+        data = await file.read()
+        if len(data) > 5 * 1024 * 1024:
+            raise HTTPException(413, "文件超过 5MB 上限")
+        fd, tmp_path = tempfile.mkstemp(suffix=suffix)
+        try:
+            with __import__("os").fdopen(fd, "wb") as f:
+                f.write(data)
+            content = read_doc(tmp_path)
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
+    if not content.strip():
+        content = text
+    if not content.strip():
+        raise HTTPException(400, "请粘贴用例内容或上传用例文件")
+    try:
+        cases, ok = await extract_cases(content)
+    except Exception as e:  # noqa: BLE001 — LLM 结构化失败转 5xx 可见
+        raise HTTPException(502, f"用例解析失败：{e}")
+    if not ok:
+        raise HTTPException(502, "AI 解析不可用（mock 兜底或调用失败），请检查 LLM 配置后重试")
+    if not cases:
+        raise HTTPException(
+            422, "未从内容中解析出测试用例——请确认内容里有「操作步骤 + 预期结果」形态的用例"
+        )
+    return {"cases": cases, "count": len(cases), "chars": len(content)}
+
+
+class CaseRegisterBody(BaseModel):
+    """文本提取表格勾选子集 → 登记入用例库。"""
+
+    thread_label: str = ""          # 来源标签（缺省 extracted-<日期>）
+    cases: list[dict[str, Any]] = []
+
+
+@app.post("/api/case-library/register")
+def case_library_register(body: CaseRegisterBody) -> dict[str, Any]:
+    """把勾选的结构化用例登记入用例库（collection）：无会话依赖，幂等覆盖。
+
+    编号补齐：用户文档已有编号（case_id）保留；缺省 IMP-{i:03d}（与文件导入同
+    规则）。用户自己写的用例 origin=manual（用例库列表标「人工」徽标）。
+    """
+    from devflow.case_library import register_cases as register_library_cases
+
+    cases = [c for c in body.cases if isinstance(c, dict) and str(c.get("title") or "").strip()]
+    if not cases:
+        raise HTTPException(400, "没有可登记的用例（缺少标题字段）")
+    for i, c in enumerate(cases, 1):
+        if not str(c.get("case_id") or "").strip():
+            c["case_id"] = f"IMP-{i:03d}"
+        c.setdefault("origin", "manual")
+    label = body.thread_label.strip()[:80] or f"extracted-{time.strftime('%Y%m%d')}"
+    ids = [str(c["case_id"]) for c in cases]
+    out = register_library_cases(label, cases, ids)
+    return {"thread_id": label, "registered": out["registered"], "total": out["total"]}
+
+
 class LibraryDistillBody(BaseModel):
     # 无会话独立沉淀：从用例库勾选的 (thread_id, case_id) 子集
     business: dict[str, Any] | None = None
     selections: list[dict[str, str]] = []
     project_root: str = ""
+    # 直通用例（文本提取表格的勾选子集，无需先登记入库）；给定时忽略 selections
+    cases: list[dict[str, Any]] = []
+    source_label: str = ""
 
 
 class LibraryCommitBody(BaseModel):
@@ -1248,26 +1398,38 @@ class LibraryCommitBody(BaseModel):
 
 @app.post("/api/library/distill")
 async def library_distill(body: LibraryDistillBody) -> dict[str, Any]:
-    """独立沉淀预览（不落盘）：用例库勾选子集 → AI 归纳，不经澄清/用例生成流程。"""
+    """独立沉淀预览（不落盘）：用例库勾选子集或直通用例 → AI 归纳，不经澄清/用例生成流程。
+
+    cases 非空时直接使用（文本提取表格的勾选子集，无需先登记入库）；
+    否则按 selections 从用例库加载。两路都汇入 distill_preview_core。
+    """
     from devflow.case_library import load_thread
     from devflow.checklist.distill import distill_preview_core
 
-    wanted = {
-        (str(s.get("thread_id") or "").strip(), str(s.get("case_id") or "").strip())
-        for s in body.selections if isinstance(s, dict)
-    } - {("", "")}
-    wanted = {(t, c) for t, c in wanted if t and c}
-    if not wanted:
-        raise HTTPException(400, "至少勾选一条用例库中的用例")
-    picked: list[dict[str, Any]] = []
-    by_thread = {t: {str(r.get("case_id") or ""): r for r in load_thread(t)} for t, _ in wanted}
-    for t, cid in sorted(wanted):
-        rec = by_thread[t].get(cid)
-        if rec is not None:
-            picked.append(rec)
-    if not picked:
-        raise HTTPException(400, "勾选的用例在用例库中均已不存在，请刷新后重选")
-    source_label = "+".join(sorted({t for t, _ in wanted}))[:200]
+    direct = [
+        dict(c) for c in body.cases
+        if isinstance(c, dict) and str(c.get("title") or "").strip()
+    ]
+    if direct:
+        picked = direct
+        source_label = body.source_label.strip() or "extract"
+    else:
+        wanted = {
+            (str(s.get("thread_id") or "").strip(), str(s.get("case_id") or "").strip())
+            for s in body.selections if isinstance(s, dict)
+        } - {("", "")}
+        wanted = {(t, c) for t, c in wanted if t and c}
+        if not wanted:
+            raise HTTPException(400, "至少勾选一条用例库中的用例，或提供直通用例")
+        picked: list[dict[str, Any]] = []
+        by_thread = {t: {str(r.get("case_id") or ""): r for r in load_thread(t)} for t, _ in wanted}
+        for t, cid in sorted(wanted):
+            rec = by_thread[t].get(cid)
+            if rec is not None:
+                picked.append(rec)
+        if not picked:
+            raise HTTPException(400, "勾选的用例在用例库中均已不存在，请刷新后重选")
+        source_label = body.source_label.strip() or "+".join(sorted({t for t, _ in wanted}))[:200]
     try:
         return await distill_preview_core(
             picked, body.business, project_root=body.project_root, source_label=source_label,

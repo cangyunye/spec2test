@@ -134,11 +134,17 @@ class TestGraphReviewIntegration:
         assert snapshot.values.get("logic_graph") is not None
         assert snapshot.values["logic_graph"].get("graph_type") == "flowchart"
 
-        # 2. approve 制图门 → 清单路由门（必弹，空库跳过）→ 停在终审 review
+        # 2. approve 制图门 → 环境确认门 → 清单路由门（必弹，空库跳过）→ 停在终审 review
         list(self.graph.stream(Command(resume="approve"), self.config, stream_mode="updates"))
+        # 环境确认门（代码模式必弹）：自动化动手前先立测试环境档案并预检
+        snapshot = self.graph.get_state(self.config)
+        assert "env_review" in (snapshot.next or []), \
+            f"制图通过后应先停在环境确认门，实际 next={snapshot.next}"
+        assert snapshot.values.get("env_preflight") is not None  # 预检报告已落 checkpoint
+        list(self.graph.stream(Command(resume="confirm"), self.config, stream_mode="updates"))
         snapshot = self.graph.get_state(self.config)
         assert "checklist_route_gate" in (snapshot.next or []), \
-            f"approve 制图门后应先停在清单路由门，实际 next={snapshot.next}"
+            f"环境确认后应停在清单路由门，实际 next={snapshot.next}"
         list(self.graph.stream(Command(resume={"decision": "skip"}), self.config, stream_mode="updates"))
         snapshot = self.graph.get_state(self.config)
         assert "review" in (snapshot.next or []), f"清单门跳过后应到达终审 review，实际 next={snapshot.next}"

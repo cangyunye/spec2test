@@ -135,6 +135,10 @@ SYSTEM_PROMPT_TEST_DESIGN = """你是有经验的测试架构师。根据【需�
 按「前置准备 → 操作步骤 → 预期结果」描述完整业务路径，覆盖需求中的每条验收标准和每个边界场景；
 不要假设实现细节，不要引用具体代码文件或函数。
 
+提供了【测试环境档案】时：它决定测试怎么落地——按其中的自动化模式选择测试层级，前置条件与步骤
+引用档案里的真实环境信息（服务地址、操作方式、库名、编码），并逐条遵守禁止事项；档案标注本机不能
+代跑的模式（远程 / 界面）时，产出可拿到目标环境执行的用例，不要假设 devflow 会替你执行。
+
 ## 表述要求
 - 标题概括「谁在什么条件下做什么、预期什么结果」，便于评审与回归选择。
 - 步骤分步编写，每步可执行、可验证；涉及页面/入口写清操作路径。
@@ -162,6 +166,7 @@ def _build_user_prompt(
     checklists: list[dict[str, str]] | None = None,
     feature: dict[str, Any] | None = None,
     doc_manifest: dict[str, Any] | None = None,
+    env_guidance: str | None = None,
 ) -> str:
     req = requirement or {}
     root_line = (
@@ -291,6 +296,9 @@ def _build_user_prompt(
             "【文档引用标注】依据文档切片的用例，rationale 里注明「章节:<CH-xxx>」"
             "「接口:<API-xxx>」「模型:<MDL-xxx>」。\n"
         )
+    if env_guidance and env_guidance.strip():
+        # 测试环境档案：在哪测、怎么操作、编码口径、禁止事项——用例可执行的前提
+        parts.append(env_guidance.strip() + "\n")
     tail = (
         "请按上述设计策略系统化输出测试场景组：先写 overview 测试概述（总-分结构的总文档），"
         "再输出 scenarios（每条标注 case_type 设计方法与 target 所属模块），最后给出 self_check 自检结论。"
@@ -323,6 +331,7 @@ class LlmTestGenProvider(TestGenProvider):
         feature: dict[str, Any] | None = None,
         skill_paths: list[str] | None = None,
         doc_manifest: dict[str, Any] | None = None,
+        env_guidance: str | None = None,
     ) -> TestReport:
         graph = logic_graph or {}
         result = await invoke_json(
@@ -330,7 +339,7 @@ class LlmTestGenProvider(TestGenProvider):
             user_prompt=_build_user_prompt(
                 project_root, target_symbols, graph,
                 requirement=requirement, feedback=feedback, checklists=checklists,
-                feature=feature, doc_manifest=doc_manifest,
+                feature=feature, doc_manifest=doc_manifest, env_guidance=env_guidance,
             ),
             response_model=_TestDesign,
             response_type="test_design",

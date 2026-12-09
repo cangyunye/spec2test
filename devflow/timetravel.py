@@ -43,6 +43,8 @@ NODE_ORDER: tuple[str, ...] = (
     "graph_type_select",
     "graph_generate",
     "graph_review",
+    "env_check",
+    "env_review",
     "code_search",
     "graph_render",
     "code_gen",
@@ -52,21 +54,25 @@ NODE_ORDER: tuple[str, ...] = (
     "feature_split",
     "feature_gate",
     "test_gen",
+    "test_script",
     "test_run",
     "review",
 )
 
 # 各节点写入的业务字段（messages / current_stage / retry_count / last_error*
-# 不在此表，回退时统一特判）。requirement / session_title / clarify_mode 是
-# 跨轮累积量，重跑 clarify_extract 会增量合并，不在清理范围。
+# 不在此表，回退时统一特判）。requirement / session_title / clarify_mode /
+# env_profile 是跨轮累积量（用户事实），回退不清；env_profile 只清确认标记与
+# 预检报告，让环境门禁在新分支上重新过一遍。
 NODE_FIELDS: dict[str, tuple[str, ...]] = {
     "clarify_extract": ("requirement_confirmed", "clarify_mode_prompt",
                         "clarify_round_user_chars", "clarify_round_no_progress"),
     "clarify_validate": ("missing_fields",),
     "requirement_review": ("requirement_confirmed",),
-    "graph_type_select": ("graph_type",),
+    "graph_type_select": ("graph_type", "skip_graph"),
     "graph_generate": ("logic_graph",),
     "graph_review": ("review_feedback",),
+    "env_check": ("env_preflight",),
+    "env_review": ("env_confirmed", "env_decision", "env_errors"),
     "code_search": ("code_context",),
     "graph_render": ("logic_graph",),          # 渲染后端回填 mermaid，同一字段
     "code_gen": ("code_changes", "test_failure"),
@@ -76,6 +82,7 @@ NODE_FIELDS: dict[str, tuple[str, ...]] = {
     "feature_split": ("features", "feature_questions"),
     "feature_gate": ("feature_questions",),
     "test_gen": ("test_report",),
+    "test_script": ("test_scripts",),
     "test_run": ("test_report", "test_failure"),
     "review": ("review_feedback",),
 }
@@ -88,8 +95,13 @@ CLEAR_VALUES: dict[str, Any] = {
     "clarify_round_no_progress": False,
     "missing_fields": [],
     "graph_type": None,
+    "skip_graph": False,
     "logic_graph": None,
     "review_feedback": None,
+    "env_preflight": None,
+    "env_confirmed": False,
+    "env_decision": None,
+    "env_errors": [],
     "code_context": [],
     "code_changes": [],
     "code_apply": None,
@@ -100,6 +112,7 @@ CLEAR_VALUES: dict[str, Any] = {
     "features": [],
     "feature_questions": [],
     "test_report": None,
+    "test_scripts": None,
 }
 
 # 回退后 current_stage 的提示值（节点重跑时会自行覆盖，这里只求不显示过期阶段）
@@ -112,6 +125,8 @@ STAGE_AT: dict[str, str] = {
     "graph_type_select": "graph",
     "graph_generate": "graph",
     "graph_review": "graph",
+    "env_check": "search",
+    "env_review": "search",
     "code_search": "search",
     "graph_render": "search",
     "code_gen": "code",
@@ -121,6 +136,7 @@ STAGE_AT: dict[str, str] = {
     "feature_split": "test",
     "feature_gate": "test",
     "test_gen": "test",
+    "test_script": "test",
     "test_run": "test",
     "review": "review",
 }

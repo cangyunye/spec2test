@@ -10,10 +10,12 @@ const S = {
   tid: null, running: false, gate: null, gatePayload: null,
   stage: "clarify", startedAt: 0, lastNodeAt: 0, timer: null,
   graph: null, report: null, health: null, noCode: false, testCardEl: null,
+  scripts: null,     // 按测试环境生成的自动化脚本元数据（artifact.test_scripts）
   autoScroll: true, live: new Map(), theme: document.documentElement.dataset.theme || "dark",
   mermaidReady: false,
   lastSeq: 0,        // 事件游标：断线重连/换会话回来按此补齐丢失进度
   req: {},           // 当前会话 requirement（含 project_root，TC-CHECKLIST 浏览用）
+  envEdits: {},      // 环境门禁卡片上就地修改的档案字段（点路径 → 值），确认 / 重新预检时提交
   history: [],       // 回退锚点（GET /history，新→旧）
   msgIds: new Set(), // 已渲染的消息 id：compress 截断会整批重发保留消息，据此去重
   pendingEdit: null, // 「编辑重发」流程中：回退完成后放回输入框的原文
@@ -28,7 +30,8 @@ const S = {
   docChipDismissed: "",     // 用户选「仍按文本发送」时的原文：同文本不再重复弹 chip
   intaking: false,          // /doc/intake 进行中：挡住重复提交
   lib: { root: "", tree: [], exists: true, search: "",       // TC-CHECKLIST 浏览抽屉数据（/api/library 全量缓存）
-         tab: "checklist", cases: [], threads: [], casesRoot: "" }, // 用例库页签（/api/case-library）
+         tab: "checklist", cases: [], threads: [], casesRoot: "",
+         extract: null },  // 文本提取会话：{cases, srcLabel}（/api/case-library/extract 产出的勾选表格）
 };
 
 /* 是否提供项目代码：true=代码模式（检索/生成）；false=仅需求模式（直接出端到端用例） */
@@ -246,6 +249,7 @@ function setStep(idx, running) {
 function stepIdxForStage(stage) {
   if (stage === "requirement_review") return 1;   // 制图前门禁：停在「逻辑制图」步
   if (stage === "graph_review") return 2;
+  if (stage === "env_review") return 2;            // 环境门禁在制图评审之后、代码检索之前
   if (stage === "human_review") return 6;  // 门禁 id（openGate/submitGate 直接传入），漏映射会被兜底回 0
   if (stage in STAGE_ORDER) return STAGE_ORDER[stage];
   return 0;
@@ -306,6 +310,16 @@ function attachMsgActions(m, text, isUser) {
   m.appendChild(row);
 }
 function addDivider(label, sub, info) {
+  // sub 可能是对象（门禁上的就地修改，如 {platform: "windows"}）：转成 k=v 的可读摘要，
+  // 直接拼字符串会渲染成 [object Object]
+  if (sub && typeof sub === "object") {
+    const parts = Object.entries(sub).map(([k, v]) => {
+      const txt = Array.isArray(v) ? v.join("/") : (v && typeof v === "object" ? JSON.stringify(v) : String(v));
+      return `${k}=${txt}`;
+    });
+    const joined = parts.join("；");
+    sub = joined.length > 140 ? joined.slice(0, 140) + "…" : joined;
+  }
   const d = h("div", "divider" + (info ? " info" : ""));
   const span = h("span", "mono", label + (sub ? `  ·  ${sub}` : ""));
   d.appendChild(span);
@@ -1320,6 +1334,51 @@ function fallbackCopy(text, done) {
   ta.remove();
 }
 
+/* 自动化测试脚本卡：按测试环境生成的 pytest 套件 + 平台运行器（远程环境可下载带走） */
+function renderScriptsCard(p) {
+  S.scripts = p || null;
+  const card = h("div", "card scripts-card");
+  const head = h("div", "card-head");
+  head.appendChild(h("div", "card-title", "AUTOMATION · 自动化测试脚本"));
+  card.appendChild(head);
+  const body = h("div", "scripts-body");
+  if (!p || !p.generated) {
+    body.appendChild(h("p", "cl-hint", "未生成可自动执行的脚本：" + ((p && (p.reason || p.error)) || "未知原因")));
+    card.appendChild(body);
+    feedAppend(card);
+    return;
+  }
+  const modeLabel = { local_pytest: "本机 pytest", script_run: "脚本运行", service_api: "服务接口", remote_exec: "远程（打包交付）" }[p.mode] || p.mode || "本机";
+  body.appendChild(h("p", "cl-hint",
+    `按「${modeLabel}」生成 ${(p.files || []).length} 个文件（pytest 套件 + 平台运行器）→ ${p.dir || ""}`));
+  const list = h("div", "scripts-files");
+  (p.files || []).forEach((f) => {
+    const row = h("div", "scripts-file");
+    row.appendChild(h("span", "mono", String(f.path || "").split("/").pop() || String(f.path || "")));
+    row.appendChild(h("span", "scripts-kind", f.kind || ""));
+    list.appendChild(row);
+  });
+  body.appendChild(list);
+  if ((p.notes || []).length) body.appendChild(h("p", "cl-hint", "生成备注：" + p.notes.join("；")));
+  const actions = h("div", "scripts-actions");
+  if (S.tid) {
+    actions.appendChild(miniBtn("↓ 下载脚本包", async () => {
+      const resp = await fetch(`/api/sessions/${S.tid}/export?format=scripts`);
+      if (!resp.ok) { toast("下载失败", (await resp.text()).slice(0, 120), "err"); return; }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = `casecraft-scripts-${S.tid}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast("已下载脚本包", "含 pytest 套件、运行器与 README");
+    }));
+  }
+  body.appendChild(actions);
+  card.appendChild(body);
+  feedAppend(card);
+}
+
 /* 全量导出条 */
 function renderExportBar() {
   if (document.querySelector(".exportbar") || !S.tid) return;
@@ -1559,6 +1618,8 @@ function renderArtifact(kind, payload) {
   else if (kind === "code_context") renderContextCard(Array.isArray(payload) ? payload : []);
   else if (kind === "code_changes") renderChangesCard(Array.isArray(payload) ? payload : []);
   else if (kind === "test_report") renderTestCard(payload);
+  else if (kind === "test_scripts") renderScriptsCard(payload);
+  else if (kind === "env") renderEnvCard(payload);
 }
 
 function onStreamEnd(e) {
@@ -1573,6 +1634,7 @@ function onStreamEnd(e) {
   S.stopping = false;
   if (S.gate) {
     const gateStage = S.gate === "graph_review" ? "graph_review"
+      : S.gate === "env_review" ? "env_review"
       : S.gate === "graph_type_select" ? "graph"
       : S.gate === "requirement_review" ? "requirement_review"
       : S.gate === "checklist_route" || S.gate === "feature_questions" ? "test" : "review";
@@ -1607,6 +1669,7 @@ const GATE_META = {
   requirement_review: { n: 0, tag: "GATE · 需求确认", title: "需求确认：这些字段准确吗？" },
   graph_type_select: { n: 0, title: "制图前 · 选择逻辑图种类" },
   graph_review: { n: 1, title: "制图评审：逻辑图与需求对齐了吗？" },
+  env_review: { n: 0, tag: "GATE · 测试环境", title: "测试环境确认：自动化执行条件对了吗？" },
   human_review: { n: 2, title: "人工验收：产物达到验收标准了吗？" },
   checklist_route: { n: 0, tag: "GATE · 清单路由", title: "业务清单路由：确认要注入的检查清单" },
   feature_questions: { n: 0, tag: "GATE · 拆分确认", title: "测试拆分完成：确认功能点与待定问题" },
@@ -1650,7 +1713,9 @@ function gateSubText(gate) {
     return "AI 从描述中提炼的字段已标出 · 可直接修改后确认 · 确认后才会进入制图；驳回则先补充需求";
   }
   if (gate === "graph_type_select") {
-    return "选择将决定制图视角与结构化产物形态 · 选定后本次需求内不再重复询问";
+    return S.gatePayload.can_skip
+      ? "选择将决定制图视角与结构化产物形态 · 图画不准也可跳过制图直接设计用例"
+      : "选择将决定制图视角与结构化产物形态 · 选定后本次需求内不再重复询问";
   }
   if (gate === "checklist_route") {
     if (!(S.gatePayload.candidates || []).length) {
@@ -1663,6 +1728,10 @@ function gateSubText(gate) {
   }
   if (gate === "feature_questions") {
     return "每个功能点将独立设计用例后合并 · 回答问题可修正拆分方向，跳过则按推荐项执行";
+  }
+  if (gate === "env_review") {
+    return "自动化动手前先确认：平台 / 部署形态 / 操作方式 / 数据库 / 变更范围 / 编码 / 禁止事项"
+      + " · 可直接修改字段，改完可先「重新预检」看结论";
   }
   if (gate === "graph_review") {
     return S.noCode
@@ -1722,6 +1791,14 @@ function openGate(gate, payload) {
       $("btnReject").classList.remove("hidden");
       body.appendChild(gateChecklistBody(S.gatePayload));
     }
+  } else if (gate === "env_review") {
+    // 环境确认：字段可编辑（改完可先重新预检），确认后按档案生成与执行测试；跳过 = 不提供环境信息
+    $("btnApprove").textContent = "确认，按此档案执行";
+    $("btnReject").textContent = "跳过环境确认";
+    $("btnReject").classList.remove("hidden");
+    $("btnApprove").classList.remove("hidden");
+    S.envEdits = {};
+    body.appendChild(gateEnvBody(S.gatePayload));
   } else if (gate === "feature_questions") {
     // 拆分问题确认：「确认」= 按所选答案开始逐功能点设计，「跳过」= 全部按推荐项
     $("btnApprove").textContent = "确认，开始设计";
@@ -1747,7 +1824,8 @@ function openGate(gate, payload) {
   $("gateModal").classList.remove("hidden");
   $("gatePill").classList.add("hidden");
   setStep(stepIdxForStage(gate === "graph_type_select" ? "graph"
-    : gate === "feature_questions" ? "test" : gate), false);
+    : gate === "feature_questions" ? "test"
+    : gate === "env_review" ? "env_review" : gate), false);
   // 终审门禁就绪：测试卡按当前状态重画，显出「＋ 添加用例」补录入口
   if (gate === "human_review") refreshTestCard();
   refreshAdoptUI();
@@ -2118,7 +2196,8 @@ function renderCaseLibList() {
   if (!threads.length) {
     body.appendChild(h("div", "cl-empty",
       `用例库还是空的 · 库根：${S.lib.casesRoot || "—"}。`
-      + "采纳即登记：终审勾选采纳 / CLI `approve 1,3-5` 自动入库；也可 ⬆ 导入 CaseCraft 导出的 CSV 或 JSON 用例。"));
+      + "采纳即登记：终审勾选采纳 / CLI `approve 1,3-5` 自动入库；也可 ⬆ 导入 CSV/JSON 用例，"
+      + "或 ✎ 文本提取——粘贴自己写的用例让 AI 整理成表格后勾选入库。"));
     $("libDrawerRoot").textContent = `用例库：${S.lib.casesRoot || "—"}`;
     return;
   }
@@ -2219,9 +2298,13 @@ async function genLibDistill(prev) {
   const biz = collectBusiness(prev.tree, prev.formEl);
   if (biz.err) { toast("缺少业务类型", biz.err, "err"); return; }
   try {
+    // cases（文本提取勾选子集，无需先入库）优先；否则按 (thread, case_id) 从用例库取
+    const payload = prev.cases
+      ? { business: biz.business, cases: prev.cases, source_label: "extract" }
+      : { business: biz.business, selections: prev.selections };
     const preview = await api("/api/library/distill", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ business: biz.business, selections: prev.selections }),
+      body: JSON.stringify(payload),
     });
     prev.preview = preview;
     renderDistillPreviewInto(prev.prevEl, preview);
@@ -2255,6 +2338,170 @@ async function commitLibDistill(prev) {
     await loadLibraryDrawer();
     flashLibRow(prev.preview.rel_dir);
   } catch (err) { toast("写入失败", err.message, "err"); }
+}
+
+/* ═══ 用例库页签 · 文本提取：自己写的用例 → AI 一次性整理成表格 → 勾选入库/归纳 ═══
+   输入不限格式（Excel 复制的段落 / Word 用例文档 / 聊天记录）；一次 LLM 调用出全部
+   结构化用例（一次性生成表格），勾选子集两条去路：登记入用例库（collection）/
+   直通归纳为清单条目。AI 只整理不创作——模板集合的价值在忠实还原用户的用例习惯。 */
+
+function openCaseExtract() {
+  S.lib.extract = null;
+  const body = $("libDrawerBody");
+  body.innerHTML = "";
+  const wrap = h("div", "case-extract-form");
+  wrap.appendChild(h("h4", null, "从文本提取用例模板"));
+  wrap.appendChild(h("div", "cl-hint",
+    "粘贴或上传你写的测试用例（格式不限），AI 一次性整理成结构化表格；只整理不创作——"
+    + "解析结果勾选后可登记入用例库，或直接归纳为清单条目。"));
+  const ta = h("textarea", "dl-input case-extract-ta");
+  ta.rows = 10;
+  ta.placeholder = "在此粘贴用例，例如：\n\n1. 正常支付：已登录用户用余额支付订单 → 支付成功，余额扣减\n2. 余额不足时支付 → 提示余额不足，订单状态不变\n…";
+  wrap.appendChild(ta);
+  const actions = h("div", "cl-empty-actions");
+  actions.appendChild(miniBtn("✦ 解析用例", () => runCaseExtract(ta.value), "AI 整段解析为结构化用例表格"));
+  actions.appendChild(miniBtn("📄 上传文件", () => $("libCaseExtractFile").click(), "支持 .docx / .txt / .md"));
+  actions.appendChild(miniBtn("↩ 返回列表", () => renderCaseLibList()));
+  wrap.appendChild(actions);
+  const hint = h("div", "dl-root mono", "");
+  wrap.appendChild(hint);
+  body.appendChild(wrap);
+}
+
+async function extractFromFile(ev) {
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = "";
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  const body = $("libDrawerBody");
+  const hint = body.querySelector(".case-extract-form .dl-root");
+  if (hint) hint.textContent = `解析中：${file.name}…`;
+  try {
+    const out = await api("/api/case-library/extract", { method: "POST", body: fd });
+    S.lib.extract = { cases: out.cases || [], srcLabel: file.name };
+    renderCaseExtractTable();
+  } catch (err) {
+    toast("解析失败", err.message, "err");
+    if (hint) hint.textContent = "";
+  }
+}
+
+async function runCaseExtract(text) {
+  if (!String(text || "").trim()) {
+    toast("先粘贴用例内容", "把用例原文贴进上方文本框，或点「上传文件」", "err");
+    return;
+  }
+  const body = $("libDrawerBody");
+  const hint = body.querySelector(".case-extract-form .dl-root");
+  if (hint) hint.textContent = "解析中（一次性整段解析，长文本可能要等一会儿）…";
+  try {
+    const fd = new FormData();
+    fd.append("text", text);
+    const out = await api("/api/case-library/extract", { method: "POST", body: fd });
+    S.lib.extract = { cases: out.cases || [], srcLabel: "" };
+    renderCaseExtractTable();
+  } catch (err) {
+    toast("解析失败", err.message, "err");
+    if (hint) hint.textContent = "";
+  }
+}
+
+/* 提取结果表格：每条用例一行（勾选 + 编号/优先级/标题 + 明细），头部全选 + 两条去路 */
+function renderCaseExtractTable() {
+  const ex = S.lib.extract;
+  if (!ex || !(ex.cases || []).length) { renderCaseLibList(); return; }
+  const body = $("libDrawerBody");
+  body.innerHTML = "";
+  const head = h("div", "case-extract-head");
+  const all = h("label", "case-extract-all");
+  const allCb = h("input");
+  allCb.type = "checkbox";
+  allCb.checked = true;
+  allCb.onchange = () => {
+    body.querySelectorAll(".case-row input[type=checkbox]").forEach((cb) => { cb.checked = allCb.checked; });
+  };
+  all.appendChild(allCb);
+  all.appendChild(h("span", null, `全选（共 ${ex.cases.length} 条）`));
+  head.appendChild(all);
+  head.appendChild(h("span", "cl-hint", `来源：${ex.srcLabel || "粘贴文本"} · 勾选后登记入库或归纳清单`));
+  body.appendChild(head);
+  ex.cases.forEach((c, i) => body.appendChild(caseExtractRow(c, i)));
+  const actions = h("div", "cl-empty-actions case-extract-actions");
+  const labelIn = h("input", "dl-input mono");
+  labelIn.placeholder = "来源标签（可选，缺省 extracted-日期）";
+  actions.appendChild(labelIn);
+  actions.appendChild(miniBtn("☑ 登记勾选用例到用例库", () => registerExtractedCases(labelIn.value),
+    "勾选的用例写入用例库（collection），后续可随时沉淀/复用"));
+  actions.appendChild(miniBtn("✦ 用勾选用例归纳清单", () => distillExtractedCases(),
+    "跳过入库，直接把勾选用例 AI 归纳为 checklist 条目"));
+  actions.appendChild(miniBtn("↩ 重新解析", () => openCaseExtract()));
+  body.appendChild(actions);
+}
+
+function caseExtractRow(c, i) {
+  const wrap = h("div", "case-extract-item");
+  const row = h("label", "lib-drawer-hit case-row");
+  const cb = h("input");
+  cb.type = "checkbox";
+  cb.checked = true;
+  cb.dataset.idx = String(i);
+  row.appendChild(cb);
+  row.appendChild(h("span", "mono", c.case_id || `#${i + 1}`));
+  row.appendChild(h("span", "prio " + String(c.priority || "P1").toUpperCase(), String(c.priority || "P1").toUpperCase()));
+  row.appendChild(h("span", "dl-case-title", c.title || "—"));
+  wrap.appendChild(row);
+  const detail = h("div", "case-extract-detail");
+  const meta = [c.case_type, c.target ? `模块：${c.target}` : "", c.precondition ? `前置：${c.precondition}` : ""]
+    .filter(Boolean).join(" · ");
+  if (meta) detail.appendChild(h("div", "ced-meta", meta));
+  if (c.steps) detail.appendChild(h("div", "ced-line", "步骤：" + c.steps));
+  if (c.expected) detail.appendChild(h("div", "ced-line", "预期：" + c.expected));
+  if (c.rationale) detail.appendChild(h("div", "ced-line", "依据：" + c.rationale));
+  if (detail.childNodes.length) wrap.appendChild(detail);
+  return wrap;
+}
+
+function checkedExtractedCases() {
+  const boxes = [...$("libDrawerBody").querySelectorAll(".case-row input[type=checkbox]:checked")];
+  const cases = boxes.map((b) => S.lib.extract.cases[Number(b.dataset.idx)]).filter(Boolean);
+  if (!cases.length) toast("先勾选用例", "在解析表格里勾选要处理的用例", "err");
+  return cases;
+}
+
+async function registerExtractedCases(label) {
+  const cases = checkedExtractedCases();
+  if (!cases.length) return;
+  try {
+    const out = await api("/api/case-library/register", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thread_label: label || "", cases }),
+    });
+    toast("已登记入用例库", `${out.thread_id} · ${out.registered} 条（采纳库勾选可沉淀清单）`);
+    S.lib.extract = null;
+    await loadCaseLibrary();
+  } catch (err) { toast("登记失败", err.message, "err"); }
+}
+
+async function distillExtractedCases() {
+  const cases = checkedExtractedCases();
+  if (!cases.length) return;
+  const prev = { selections: [], cases, tree: [], formEl: null, prevEl: null, preview: null };
+  try { prev.tree = (await api("/api/library")).tree || []; } catch { /* 库树失败不阻塞新建业务 */ }
+  const body = $("libDrawerBody");
+  body.innerHTML = "";
+  const formEl = h("div", "dl-form");
+  formEl.appendChild(bizSectionEl(prev.tree, S.lib.casesRoot || "").bizSec);
+  formEl.appendChild(h("div", "cl-hint",
+    `已勾选 ${cases.length} 条用例，AI 归纳为「可验证的一句话检查点」后登记到所选业务目录（用例本身不登记入用例库）。`));
+  const actions = h("div", "cl-empty-actions");
+  actions.appendChild(miniBtn("✦ 生成预览", () => genLibDistill(prev), "AI 归纳为清单条目"));
+  actions.appendChild(miniBtn("↩ 返回表格", () => renderCaseExtractTable()));
+  formEl.appendChild(actions);
+  prev.formEl = formEl;
+  prev.prevEl = h("div", "hidden");
+  body.appendChild(formEl);
+  body.appendChild(prev.prevEl);
 }
 
 /* 关键词命中：业务名 / 目录 / 描述 / 关键词 / 检查点文本 */
@@ -2466,6 +2713,18 @@ function gateTypeBody(p) {
     b.onclick = () => pickGraphType(c.id, c.label || c.id);
     wrap.appendChild(b);
   });
+  // 跳过制图（仅需求模式；代码模式下游消费图结构，服务端不下发 can_skip）：
+  // 图只是设计参考，画不准时不必卡在制图上——直接进清单路由与用例设计
+  if (p.can_skip) {
+    const skip = h("button", "gt-card gt-skip");
+    const head = h("div", "gt-head");
+    head.appendChild(h("span", "gt-icon mono", "⏭"));
+    head.appendChild(h("span", "gt-label", "跳过制图，直接设计用例"));
+    skip.appendChild(head);
+    skip.appendChild(h("div", "gt-desc", "不生成逻辑图，需求确认后直接进入清单路由与端到端测试用例设计（本轮不再有制图评审门）"));
+    skip.onclick = () => skipGraphType();
+    wrap.appendChild(skip);
+  }
   return wrap;
 }
 
@@ -2479,6 +2738,18 @@ function pickGraphType(typeId, label) {
   setRunning(true);
   startRun({ op: "gate", decision: typeId, comment: "" });
   toast("图种类已选定", `开始按「${label}」制图`);
+}
+
+function skipGraphType() {
+  if (!S.gate || S.running) return;
+  $("gateModal").classList.add("hidden");
+  $("gatePill").classList.add("hidden");
+  S.gate = null;
+  addDivider("已跳过制图 · 直接设计用例", null, true);
+  setStep(1, true);
+  setRunning(true);
+  startRun({ op: "gate", decision: "skip", comment: "" });
+  toast("已跳过制图", "需求清单将直接作为用例设计依据");
 }
 
 function gateGraphBody(p) {
@@ -2584,6 +2855,7 @@ function closeGateToPeek() {
     S.gate === "graph_type_select" ? "图种类待选择" :
     S.gate === "checklist_route" ? "清单路由待确认" :
     S.gate === "feature_questions" ? "拆分确认待决策" :
+    S.gate === "env_review" ? "测试环境待确认" :
     S.gate === "graph_review" ? "制图评审待决策" : "人工验收待决策";
   $("gatePill").classList.remove("hidden");
 }
@@ -2608,6 +2880,7 @@ function submitGate(decision, comment) {
   const isRoute = gate === "checklist_route";
   const isReqReview = gate === "requirement_review";
   const isFq = gate === "feature_questions";
+  const isEnv = gate === "env_review";
   // 拆分确认门禁：approve/reject 映射为 confirm/skip，携带问题答案（未答按推荐项）
   const fqDecision = isFq ? (decision === "approve" ? "confirm" : "skip") : null;
   const fqAnswers = isFq ? (S.fqAnswers || {}) : null;
@@ -2620,6 +2893,10 @@ function submitGate(decision, comment) {
   const reqEdits = isReqReview ? (S.rrEdits || {}) : {};
   const editCount = Object.keys(reqEdits).length;
   const fields = editCount ? JSON.stringify(reqEdits) : "";
+  // 环境门禁：approve/reject 映射为 confirm/skip，携带就地修改的档案字段
+  const envEdits = isEnv ? (S.envEdits || {}) : {};
+  const envEditCount = Object.keys(envEdits).length;
+  const envFields = envEditCount ? JSON.stringify(envEdits) : "";
   $("gateModal").classList.add("hidden");
   $("gatePill").classList.add("hidden");
   S.gate = null;
@@ -2640,6 +2917,13 @@ function submitGate(decision, comment) {
     } else {
       addDivider("需求未确认 · 退回补充", comment ? `「${comment.slice(0, 40)}」` : null, true);
     }
+  } else if (isEnv) {
+    addDivider(
+      decision === "approve"
+        ? (envEditCount ? `测试环境已确认 · 修改 ${envEditCount} 个字段` : "测试环境已确认 · 按预检结论执行")
+        : "已跳过环境确认 · 按现有信息继续（预检结论仅供参考）",
+      envEditCount ? envEdits : null, true,
+    );
   } else if (isFq) {
     const answered = Object.keys(fqAnswers || {}).length;
     addDivider(
@@ -2665,19 +2949,230 @@ function submitGate(decision, comment) {
       ? { op: "gate", decision: decision === "approve" ? "confirm" : "reject", comment: comment || "", fields }
       : isFq
         ? { op: "gate", decision: fqDecision, comment: "", answers: fqAnswers }
-        : { op: "gate", decision, comment: comment || "" });
+        : isEnv
+          ? { op: "gate", decision: decision === "approve" ? "confirm" : "skip", comment: "", fields: envFields }
+          : { op: "gate", decision, comment: comment || "" });
   toast(
     isRoute ? (routeDecision === "confirm" ? "清单已加载" : "已跳过清单")
       : isReqReview ? (decision === "approve"
         ? (editCount ? `已确认并按修改后的清单制图（${editCount} 项）` : "需求已确认，开始制图")
         : "需求已退回，请补充后继续")
       : isFq ? (decision === "approve" ? "拆分已确认，开始逐功能点设计" : "已跳过确认，按推荐项继续")
-        : decision === "approve" ? "已通过" : "意见已回传",
+        : isEnv ? (decision === "approve"
+          ? (envEditCount ? `已按修改后的档案执行（${envEditCount} 项）` : "环境已确认，开始指导测试")
+          : "已跳过环境确认")
+          : decision === "approve" ? "已通过" : "意见已回传",
     isRoute ? (routeDecision === "confirm" ? "业务检查清单将作为用例设计依据" : "按常规流程设计用例")
       : isReqReview ? (decision === "approve" ? "确认内容将作为制图与用例设计依据" : "补充需求后会重新澄清并再次请你确认")
       : isFq ? "回答结果将注入各功能点的用例设计"
         : decision === "approve" ? "流程继续推进" : "正在按意见重新执行",
   );
+}
+
+/* ── 测试环境门禁（env_review）──────────────────────── */
+
+const ENV_STATUS_ICONS = { ok: "✓", warn: "⚠", fail: "✕", skip: "—", unknown: "?" };
+
+/* 环境确认卡：预检报告（工具 / 编码 / 变更范围 / 可达性）+ 可编辑档案字段 +
+   常见禁止事项一键采纳 + 「重新预检」。字段改动进 S.envEdits，确认 / 重新预检时提交 */
+function gateEnvBody(p) {
+  const wrap = h("div", "env-wrap");
+  const errors = p.errors || [];
+  if (errors.length) {
+    wrap.appendChild(h("p", "rr-hint env-err", "上次修改有误（改对后再确认）：" + errors.join("；")));
+  }
+  const auto = p.automation || {};
+  wrap.appendChild(h("div", "env-mode",
+    `自动化模式：${auto.label || "—"}——${auto.reason || ""}`
+    + (auto.executable ? "" : "（本轮不自动执行，只产出用例 / 脚本）")));
+  const pre = p.preflight;
+  if (pre && (pre.checks || []).length) {
+    const sec = h("div", "env-pre");
+    const counts = pre.counts || {};
+    sec.appendChild(h("div", "env-sum",
+      `${pre.summary || "环境预检"}（通过 ${counts.ok || 0} · 警告 ${counts.warn || 0} · `
+      + `未通过 ${counts.fail || 0}${counts.unknown ? " · 待目标机确认 " + counts.unknown : ""}）`));
+    const list = h("div", "env-check-list");
+    (pre.checks || []).forEach((c) => {
+      const row = h("div", "env-check " + (c.status || ""));
+      row.appendChild(h("span", "env-ico", ENV_STATUS_ICONS[c.status] || "·"));
+      const body = h("div", "env-check-body");
+      body.appendChild(h("span", "env-check-label", c.label || c.id));
+      body.appendChild(h("span", "env-check-detail", c.detail || ""));
+      if (c.hint) body.appendChild(h("span", "env-check-hint", "↳ " + c.hint));
+      row.appendChild(body);
+      list.appendChild(row);
+    });
+    sec.appendChild(list);
+    wrap.appendChild(sec);
+  } else {
+    wrap.appendChild(h("p", "cl-hint", "本轮没有执行环境预检（会话没有可预检的执行条件）。"));
+  }
+  const list = h("div", "rr-list env-fields");
+  (p.fields || []).forEach((f) => {
+    const row = h("div", "rr-row" + (f.auto ? " inferred" : ""));
+    const head = h("div", "rr-head");
+    head.appendChild(h("span", "rr-label", f.label || f.key));
+    if (f.auto) head.appendChild(h("span", "rr-badge", "自动探测"));
+    head.appendChild(h("span", "rr-key mono", f.key));
+    row.appendChild(head);
+    row.appendChild(envControl(f));
+    list.appendChild(row);
+  });
+  wrap.appendChild(list);
+  const sugs = p.suggestions || [];
+  if (sugs.length) {
+    const sug = h("div", "env-sug");
+    sug.appendChild(h("div", "env-sug-title", "常见约束（点一下加入禁止事项 / 禁止调用工具）"));
+    sugs.slice(0, 5).forEach((s0) => {
+      const b = h("button", "env-sug-btn", s0.text);
+      b.type = "button";
+      b.onclick = () => {
+        addEnvLines("prohibitions", [s0.text]);
+        if ((s0.banned_tools || []).length) addEnvLines("banned_tools", s0.banned_tools);
+        b.disabled = true;
+        b.classList.add("is-adopted");
+      };
+      sug.appendChild(b);
+    });
+    wrap.appendChild(sug);
+  }
+  const re = h("button", "btn ghost env-recheck", "⟳ 重新预检（按当前修改）");
+  re.type = "button";
+  re.onclick = submitEnvRecheck;
+  wrap.appendChild(re);
+  wrap.appendChild(h("p", "rr-hint",
+    "标「自动探测」的是按项目自动填充的，请核对；修改后点「确认，按此档案执行」，"
+    + "或先「重新预检」看结论。编码项决定落盘与测试输出怎么解码（GBK 环境务必确认）。"));
+  return wrap;
+}
+
+/* 档案字段控件：select 单选 / textarea（text / list 每行一项 / kvlist k=v 行 / kv KEY=VALUE）*/
+function envControl(f) {
+  const kind = f.kind || "str";
+  const norm = () => (kind === "list" ? (Array.isArray(f.value) ? f.value : [])
+    : (f.value == null ? "" : String(f.value)));
+  const push = (v) => {
+    if (JSON.stringify(v) === JSON.stringify(norm())) delete S.envEdits[f.key];
+    else S.envEdits[f.key] = v;
+  };
+  if (kind === "select") {
+    const sel = h("select", "rr-input");
+    const empty = new Option(kind === "encoding" ? "（自动探测）" : "（未确认）", "");
+    sel.appendChild(empty);
+    (f.options || []).forEach((o) => {
+      const opt = new Option(o.label, o.value);
+      if (o.value === norm()) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    sel.onchange = () => push(sel.value);
+    return sel;
+  }
+  if (kind === "list" || kind === "kvlist" || kind === "kv" || kind === "text") {
+    const ta = h("textarea", "rr-input");
+    const text = kind === "list" ? norm().join("\n") : norm();
+    ta.value = text;
+    ta.rows = kind === "text" ? 3 : Math.min(8, Math.max(2, text.split("\n").length || 2));
+    ta.placeholder = f.hint || "";
+    if (kind === "kvlist" || kind === "kv") ta.dataset.envkey = f.key;
+    ta.oninput = () => push(kind === "list"
+      ? ta.value.split("\n").map((x) => x.trim()).filter(Boolean)
+      : ta.value);
+    return ta;
+  }
+  const inp = h("input", "rr-input");
+  inp.type = "text";
+  inp.value = norm();
+  inp.placeholder = f.hint || "";
+  inp.oninput = () => push(inp.value);
+  return inp;
+}
+
+/* 建议按钮 → 往对应 textarea 追加行（去重），并触发 input 把改动记进 S.envEdits */
+function addEnvLines(key, lines) {
+  const ta = $("gateBody").querySelector(`textarea[data-envkey="${key}"]`);
+  if (!ta) return;
+  const cur = ta.value.split("\n").map((x) => x.trim()).filter(Boolean);
+  lines.forEach((ln) => { if (!cur.includes(ln)) cur.push(ln); });
+  ta.value = cur.join("\n");
+  ta.dispatchEvent(new Event("input"));
+}
+
+/* 「重新预检」：把当前修改提交给服务端 → 回 env_check 重跑预检 → 带着新报告再弹本卡 */
+function submitEnvRecheck() {
+  if (S.gate !== "env_review" || S.running) return;
+  const edits = S.envEdits || {};
+  const fields = Object.keys(edits).length ? JSON.stringify(edits) : "";
+  $("gateModal").classList.add("hidden");
+  $("gatePill").classList.add("hidden");
+  S.gate = null;
+  addDivider("按修改重新预检测试环境", Object.keys(edits).length ? edits : null, true);
+  setRunning(true);
+  startRun({ op: "gate", decision: "recheck", comment: "", fields });
+  toast("正在重新预检", "按你修改后的档案重跑工具 / 编码 / 变更范围 / 可达性检查");
+}
+
+/* 测试环境档案卡（对话流里持久展示）：模式 / 编码 / 预检未通过项 / 档案要点 */
+function renderEnvCard(payload) {
+  const p = payload || {};
+  const profile = p.profile || {};
+  const pre = p.preflight || {};
+  const mode = pre.mode || {};
+  const enc = pre.encoding || {};
+  const card = h("div", "card env-card");
+  const head = h("div", "card-head");
+  head.appendChild(h("div", "card-title", "测试环境档案 · " + (mode.label || "执行条件")));
+  card.appendChild(head);
+  const chips = [];
+  if (String(profile.platform || "").trim()) chips.push("平台 " + profile.platform);
+  if (String(profile.access || "").trim()) chips.push(profile.access);
+  if (String(profile.deploy_form || "").trim()) chips.push(profile.deploy_form);
+  if (String(profile.service_type || "").trim()) chips.push(profile.service_type);
+  if (enc.label) chips.push("编码 " + enc.label);
+  if (pre.newline) chips.push("行尾 " + pre.newline);
+  if (chips.length) card.appendChild(h("div", "env-chips", chips.join(" · ")));
+  if ((pre.checks || []).length) {
+    const counts = pre.counts || {};
+    card.appendChild(h("div", "env-sum",
+      `${pre.summary || "环境预检"}（通过 ${counts.ok || 0} · 警告 ${counts.warn || 0} · `
+      + `未通过 ${counts.fail || 0}${counts.unknown ? " · 待目标机确认 " + counts.unknown : ""}）`));
+    const list = h("div", "env-check-list");
+    (pre.checks || []).forEach((c) => {
+      if (c.status === "ok" || c.status === "skip") return;  // 卡片只列要人看的
+      const row = h("div", "env-check " + (c.status || ""));
+      row.appendChild(h("span", "env-ico", ENV_STATUS_ICONS[c.status] || "·"));
+      const body = h("div", "env-check-body");
+      body.appendChild(h("span", "env-check-label", c.label || c.id));
+      body.appendChild(h("span", "env-check-detail", c.detail || ""));
+      row.appendChild(body);
+      list.appendChild(row);
+    });
+    if (list.children.length) card.appendChild(list);
+  }
+  const bits = [];
+  (profile.components || []).forEach((c) => bits.push(
+    "组件 " + (c.name || "?")
+    + (c.base_url ? " " + c.base_url : (c.port ? " 端口 " + c.port : ""))
+    + (c.restart ? "（重启：" + c.restart + "）" : "")));
+  (profile.databases || []).forEach((d) => bits.push(
+    "数据库 " + (d.name || "?") + (d.kind ? " " + d.kind : "")
+    + (d.host ? " @" + d.host : "") + (d.port ? ":" + d.port : "")
+    + (d.charset ? " charset=" + d.charset : "")));
+  const scope = profile.change_scope || {};
+  if (scope.branch || scope.base_ref || scope.head_ref) {
+    bits.push("变更范围 " + [scope.branch, scope.base_ref && (scope.base_ref + ".." + (scope.head_ref || "HEAD"))]
+      .filter(Boolean).join(" "));
+  }
+  if ((profile.prohibitions || []).length || (profile.banned_tools || []).length) {
+    bits.push("禁止事项 " + (profile.prohibitions || []).length + " 条"
+      + ((profile.banned_tools || []).length ? "（禁调用 " + profile.banned_tools.join("/") + "）" : ""));
+  }
+  if (bits.length) {
+    const box = h("div", "env-bits");
+    bits.forEach((b) => box.appendChild(h("div", "env-bit", "· " + b)));
+    card.appendChild(box);
+  }
+  feedAppend(card);
 }
 
 /* ── 沉淀 Checklist（用例 → 业务清单入库）────────────── */
@@ -3191,7 +3686,7 @@ async function openSession(tid) {
     S.tid = tid;
     localStorage.setItem("df-last-tid", tid);
     updateCfgBtn();
-    S.gate = null; S.graph = null; S.report = null;
+    S.gate = null; S.graph = null; S.report = null; S.scripts = null;
     S.stopped = false; S.stopping = false; S.stopSeen = false;
     S.history = [];
     S.adoptSel = new Set();
@@ -3223,6 +3718,10 @@ async function openSession(tid) {
     if (vals.logic_graph) renderGraphCard(vals.logic_graph);
     if (vals.code_changes?.length) renderChangesCard(vals.code_changes);
     if (vals.test_report) renderTestCard(vals.test_report);
+    if (vals.test_scripts) renderScriptsCard(vals.test_scripts);
+    if (vals.env_profile && Object.keys(vals.env_profile).length) {
+      renderEnvCard({ profile: vals.env_profile, preflight: vals.env_preflight });
+    }
     // 画步骤条（模式与阶段已在回放前定好）
     setStep(stepIdxForStage(S.stage), false);
     if (S.stage === "done" && !(snap.next || []).length) setStep(7, false);
@@ -3240,6 +3739,12 @@ async function openSession(tid) {
         const cand = await api(`/api/sessions/${tid}/graph-type-candidates`);
         if (cand.pending) openGate("graph_type_select", cand);
       } catch { /* 恢复候选失败不阻塞会话打开 */ }
+    } else if (next.includes("env_review")) {
+      // 测试环境确认门禁：载荷由服务端按 state 重算（预检报告已落 checkpoint）
+      try {
+        const r = await api(`/api/sessions/${tid}/env-review`);
+        if (r.pending) openGate("env_review", r);
+      } catch { /* 载荷重算失败不阻塞会话打开 */ }
     } else if (next.includes("checklist_route_gate")) {
       // 清单路由确认门禁：候选树已由 match 节点落 checkpoint，恢复端点直接回放
       try {
@@ -3654,12 +4159,12 @@ async function createAndStart(text) {
   try {
     const { thread_id } = await api("/api/sessions", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ set_fields: buildSetFields() }),
+      body: JSON.stringify({ set_fields: buildSetFields(), set_env: buildSetEnv() }),
     });
     S.tid = thread_id;
     localStorage.setItem("df-last-tid", thread_id);
     S.stage = "clarify";
-    S.graph = null; S.report = null; S.gate = null;
+    S.graph = null; S.report = null; S.gate = null; S.scripts = null;
     S.hasDocs = false; S.noticeIds = new Set(); S.docChipDismissed = "";
     S.history = []; S.lastSeq = 0;
     $("chatInput").value = ""; autoresize();
@@ -3680,7 +4185,7 @@ async function createAndStart(text) {
 /* ＋ 新会话：回到空态，等待 composer 输入（旧会话若有 run 在跑，服务端继续推进） */
 function newSession() {
   stopEvents();
-  S.tid = null; S.gate = null; S.graph = null; S.report = null; S.stage = "clarify";
+  S.tid = null; S.gate = null; S.graph = null; S.report = null; S.scripts = null; S.stage = "clarify";
   S.history = []; S.lastSeq = 0; S.pendingEdit = null;
   S.stopped = false; S.stopping = false; S.stopSeen = false;
   S.hasDocs = false; S.noticeIds = new Set(); S.docChipDismissed = ""; S.intaking = false;
@@ -3696,6 +4201,32 @@ function newSession() {
   refreshSessions();
   closeSidebar();
   $("chatInput").focus();
+}
+
+/* 测试环境档案（可选）→ --set-env 同款 key=value 列表；禁止事项里提到 PowerShell
+   会同时写入禁止调用工具（powershell/pwsh），与服务端的硬拦截口径一致 */
+function buildSetEnv() {
+  const env = [];
+  const platform = $("fEnvPlatform").value;
+  if (platform) env.push(`platform=${platform}`);
+  const access = $("fEnvAccess").value;
+  if (access) env.push(`access=${access}`);
+  const deploy = $("fEnvDeploy").value;
+  if (deploy) env.push(`deploy_form=${deploy}`);
+  const enc = $("fEnvEncoding").value;
+  if (enc) env.push(`encoding=${enc}`);
+  const dbs = $("fEnvDbs").value.trim();
+  if (dbs) env.push(`databases=${dbs}`);  // k=v 行文本，服务端按字段类型解析
+  const prohib = $("fEnvProhib").value.split("\n").map((x) => x.trim()).filter(Boolean);
+  if (prohib.length) {
+    env.push(`prohibitions=${JSON.stringify(prohib)}`);
+    const banned = new Set();
+    prohib.forEach((p) => {
+      if (/powershell|pwsh/i.test(p)) { banned.add("powershell"); banned.add("pwsh"); }
+    });
+    if (banned.size) env.push(`banned_tools=${JSON.stringify([...banned])}`);
+  }
+  return env;
 }
 
 function buildSetFields() {
@@ -3758,7 +4289,11 @@ function showEmptyState() {
 
 /* 默认 = 全空：预填示例值会把计算器字段合进任意需求（澄清合并「已有值优先」，
    用户没提到的字段永远保留旧值 → 制图被带偏与输入无关）。示例请点「✦ 示例配置」。 */
-const CFG_DEFAULTS = { fRoot: ".", fCtx: "", fIoIn: "", fIoOut: "" };
+const CFG_DEFAULTS = {
+  fRoot: ".", fCtx: "", fIoIn: "", fIoOut: "",
+  fEnvPlatform: "", fEnvAccess: "", fEnvDeploy: "", fEnvEncoding: "", fEnvDbs: "",
+  fEnvProhib: "",
+};
 
 /* 把配置表单重置回默认（新会话 = 干净配置，避免上一单的配置悄悄带进下一单） */
 function resetCfgForm() {
@@ -3766,6 +4301,12 @@ function resetCfgForm() {
   $("fCtx").value = CFG_DEFAULTS.fCtx;
   $("fIoIn").value = CFG_DEFAULTS.fIoIn;
   $("fIoOut").value = CFG_DEFAULTS.fIoOut;
+  $("fEnvPlatform").value = CFG_DEFAULTS.fEnvPlatform;
+  $("fEnvAccess").value = CFG_DEFAULTS.fEnvAccess;
+  $("fEnvDeploy").value = CFG_DEFAULTS.fEnvDeploy;
+  $("fEnvEncoding").value = CFG_DEFAULTS.fEnvEncoding;
+  $("fEnvDbs").value = CFG_DEFAULTS.fEnvDbs;
+  $("fEnvProhib").value = CFG_DEFAULTS.fEnvProhib;
   initTags($("tagModules"), []);
   initTags($("tagEdges"), []);
   initTags($("tagAccept"), []);
@@ -3794,6 +4335,23 @@ function cfgGroups() {
   if (ctx && ctx !== CFG_DEFAULTS.fCtx) groups.push({ key: "ctx", label: `背景：${ctx.slice(0, 14)}${ctx.length > 14 ? "…" : ""}`, clear: () => { $("fCtx").value = CFG_DEFAULTS.fCtx; } });
   if ((ioIn && ioIn !== CFG_DEFAULTS.fIoIn) || (ioOut && ioOut !== CFG_DEFAULTS.fIoOut))
     groups.push({ key: "io", label: "IO 约束", clear: () => { $("fIoIn").value = CFG_DEFAULTS.fIoIn; $("fIoOut").value = CFG_DEFAULTS.fIoOut; } });
+  // 测试环境（可选）：平台 / 部署形态 / 编码 / 数据库条数 / 禁止事项条数
+  const selLabel = (id) => {
+    const el = $(id), opt = el.selectedOptions && el.selectedOptions[0];
+    return el.value && opt ? opt.textContent.trim() : "";
+  };
+  const platformLabel = selLabel("fEnvPlatform");
+  if (platformLabel) groups.push({ key: "envPlatform", label: `平台 ${platformLabel}`, clear: () => { $("fEnvPlatform").value = CFG_DEFAULTS.fEnvPlatform; } });
+  const accessLabel = selLabel("fEnvAccess");
+  if (accessLabel) groups.push({ key: "envAccess", label: `连接 ${accessLabel}`, clear: () => { $("fEnvAccess").value = CFG_DEFAULTS.fEnvAccess; } });
+  const deployLabel = selLabel("fEnvDeploy");
+  if (deployLabel) groups.push({ key: "envDeploy", label: `部署 ${deployLabel}`, clear: () => { $("fEnvDeploy").value = CFG_DEFAULTS.fEnvDeploy; } });
+  const encLabel = selLabel("fEnvEncoding");
+  if (encLabel) groups.push({ key: "envEncoding", label: `编码 ${encLabel}`, clear: () => { $("fEnvEncoding").value = CFG_DEFAULTS.fEnvEncoding; } });
+  const dbLines = $("fEnvDbs").value.split("\n").map((x) => x.trim()).filter(Boolean);
+  if (dbLines.length) groups.push({ key: "envDbs", label: `数据库 ${dbLines.length}`, clear: () => { $("fEnvDbs").value = CFG_DEFAULTS.fEnvDbs; } });
+  const proLines = $("fEnvProhib").value.split("\n").map((x) => x.trim()).filter(Boolean);
+  if (proLines.length) groups.push({ key: "envProhib", label: `禁止事项 ${proLines.length}`, clear: () => { $("fEnvProhib").value = CFG_DEFAULTS.fEnvProhib; } });
   return groups;
 }
 
@@ -4063,6 +4621,7 @@ function fillSample() {
   initTags($("tagModules"), ["calculator/calc.py"]);
   initTags($("tagEdges"), ["除零", "连续运算", "负数", "小数"]);
   initTags($("tagAccept"), ["四则运算结果正确", "除零给出错误提示", "GUI 可启动"]);
+  $("fEnvDeploy").value = "desktop_app";  // 示例：GUI 计算器 → 桌面应用（决定自动化模式）
   renderCfgChips();
   updateComposer();
 }
@@ -4186,11 +4745,13 @@ function boot() {
     if (S.lib.tab === "cases") renderCaseLibList();
     else renderLibDrawer();
   });
-  // 用例库页签：切换 / 导入 / 勾选沉淀
+  // 用例库页签：切换 / 导入 / 文本提取 / 勾选沉淀
   $("libTabChecklist").onclick = async () => { setLibTab("checklist"); await loadLibraryDrawer(); };
   $("libTabCases").onclick = async () => { setLibTab("cases"); await loadCaseLibrary(); };
   $("btnLibCaseImport").onclick = () => $("libCaseImportFile").click();
   $("libCaseImportFile").onchange = importCaseFile;
+  $("btnLibCaseExtract").onclick = openCaseExtract;
+  $("libCaseExtractFile").onchange = extractFromFile;
   $("btnLibCaseDistill").onclick = distillSelectedFromLibrary;
   $("libDrawerRootInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter") { saveLibDrawerRoot(); loadLibraryDrawer(); }

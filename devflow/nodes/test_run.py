@@ -23,11 +23,33 @@ from ..config import settings
 from ..errors import DevFlowError, ExecApplyFailedError, wrap_exception
 from ..state import GlobalState
 from ..test_runner import run_pytest
+from ..testenv import (
+    AUTOMATION_MODES,
+    MODE_SERVICE_API,
+    derive_automation_mode,
+    effective_encoding,
+    effective_newline,
+    mode_executability,
+)
 
 logger = logging.getLogger(__name__)
 
 # 测试失败摘要里最多带的失败条目数
 _MAX_FAILURE_LINES = 5
+
+
+def _env_detected(state: GlobalState) -> dict[str, Any]:
+    """环境预检的探测结果（项目编码 / 技术栈 / 变更范围）；没跑过预检就是空。"""
+    return (state.get("env_preflight") or {}).get("detected") or {}
+
+
+def _unreachable_services(state: GlobalState) -> str:
+    """预检里连接失败的服务地址（service_api 模式下有则跳过执行，避免把网络问题当测试失败）。"""
+    checks = ((state.get("env_preflight") or {}).get("checks") or [])
+    bad = [str(c.get("detail") or c.get("label") or c.get("id"))
+           for c in checks
+           if str(c.get("id", "")).startswith("reach.") and c.get("status") in ("warn", "fail")]
+    return "；".join(bad[:3])
 
 
 def _build_patches(changes: list[dict[str, Any]]) -> tuple[list[code_apply.FilePatch], list[str]]:
@@ -107,8 +129,16 @@ def make_apply_code_node():
             )
             return _apply_err_out(state, err)
 
+        # 新建文件的编码 / 行尾按测试环境档案的口径：GBK 项目里的新脚本不会被写成 UTF-8，
+        # Windows 环境的新文件是 CRLF。已有文件不受影响（一律沿用自身编码与行尾）
+        env_profile = state.get("env_profile")
+        detected = _env_detected(state)
         try:
-            report = code_apply.apply_patches(project_root, patches, backup=True)
+            report = code_apply.apply_patches(
+                project_root, patches, backup=True,
+                default_encoding=effective_encoding(env_profile, detected)[0],
+                default_newline=effective_newline(env_profile, detected)[0],
+            )
         except code_apply.DiffApplyError as e:
             return _apply_err_out(
                 state,
@@ -211,12 +241,50 @@ def make_test_run_node():
             reason = (state.get("code_apply") or {}).get("reason") or "代码未落盘"
             return _finish(stage="review", executed=False, skip_reason=f"跳过执行（{reason}）")
 
-        # ── 真实执行 ──
+        # 环境未确认（用户在环境门禁上明确跳过）：按「配置完成才自动化」的口径，
+        # 本轮只交付用例与自动化脚本，不执行——不拿未确认的环境硬跑
+        if str(state.get("env_decision") or "") == "skip":
+            return _finish(stage="review", executed=False,
+                           skip_reason="测试环境未确认（已跳过环境确认）：本轮只交付用例与自动化脚本，不执行")
+
+        # ── 自动化模式：部署形态决定本机能不能代跑 ──
+        # 远程环境 / 桌面界面这类本机做不了的模式，如实带原因跳过——不假装执行过，
+        # 也不硬跑一个对本环境毫无意义的 pytest 然后误判失败
+        from ..schemas import has_project_code
+
+        env_profile = state.get("env_profile")
+        mode = derive_automation_mode(
+            env_profile, has_code=has_project_code(req),
+            stack=_env_detected(state).get("stack") or [],
+        )
+        executable, why = mode_executability(mode, env_profile)
+        if not executable:
+            return _finish(stage="review", executed=False,
+                           skip_reason=f"自动化模式「{AUTOMATION_MODES[mode]['label']}」：{why}；未执行")
+        if mode == MODE_SERVICE_API:
+            unreachable = _unreachable_services(state)
+            if unreachable:
+                return _finish(stage="review", executed=False,
+                               skip_reason=f"服务地址不可达（预检）：{unreachable}；接口自动化未执行")
+
+        # ── 真实执行：优先跑按环境生成的自动化脚本（没有则退回项目现有测试）──
+        scripts = state.get("test_scripts") or {}
+        script_paths: list[str] | None = None
+        if scripts.get("generated") and scripts.get("dir"):
+            try:
+                script_paths = [
+                    str(Path(str(scripts["dir"])).resolve().relative_to(Path(project_root).resolve()))
+                ]
+            except ValueError:
+                script_paths = [str(scripts["dir"])]
         try:
             res = await run_pytest(
                 project_root,
-                paths=settings.TEST_RUN_PATHS or None,
+                paths=script_paths or (settings.TEST_RUN_PATHS or None),
                 timeout_sec=settings.TEST_RUN_TIMEOUT_SEC,
+                python_exe=(env_profile or {}).get("python_exe") or None,
+                env_vars=(env_profile or {}).get("env_vars") or None,
+                profile=env_profile,
             )
         except Exception as e:
             logger.exception("test_run 子进程异常")
@@ -238,6 +306,10 @@ def make_test_run_node():
             "duration_sec": res["duration_sec"],
             "logs": res["logs"],
             "failures": res["failures"],
+            # 测试输出按哪个编码解码的（中文 Windows 代码页 936 上是 gbk，验收时一眼可核）
+            "output_encoding": res.get("output_encoding"),
+            # 本轮跑的是不是按环境生成的自动化脚本（False = 项目现有测试）
+            "script_generated": bool((state.get("test_scripts") or {}).get("generated")),
         })
         failures = res["failed"] + res["errors"]
         test_passed = res["total"] > 0 and failures == 0
@@ -305,6 +377,11 @@ def route_after_test_run(state: GlobalState) -> str:
     failures = int(run.get("failed", 0)) + int(run.get("errors", 0))
     if failures == 0:
         return "test_ok"
+    # 跑的是按环境生成的脚本、且全是收集/导入错误（没有一条通过）：更像脚本自身问题，
+    # 不把失败摘要喂给 code_gen 去改业务代码，直接带报告进人工验收
+    if (state.get("test_scripts") or {}).get("generated") \
+            and int(run.get("errors", 0)) > 0 and int(run.get("passed", 0)) == 0:
+        return "review_failed"
     rounds = (state.get("retry_count") or {}).get("test_run", 0)
     if rounds <= settings.TEST_RUN_MAX_FIX_ROUNDS:
         return "test_fail"

@@ -316,6 +316,11 @@ def cmd_new(
         None, "--set",
         help="手动强制赋值（可多次）：--set req_type=bug_fix --set target_modules='[\"src/a.py\"]'",
     ),
+    set_env: list[str] = typer.Option(
+        None, "--set-env",
+        help="预填测试环境档案（可多次）：--set-env platform=windows --set-env encoding=gbk "
+             "--set-env change_scope.base_ref=abc1234",
+    ),
 ) -> None:
     """新开一个会话：输入需求 → 自动追问 → 生成逻辑图（--full 启用全链路）。
 
@@ -337,6 +342,18 @@ def cmd_new(
         except ValueError as e:
             console.print(f"[red]×[/] --set 参数解析失败: {e}")
             raise typer.Exit(code=1)
+    if set_env:
+        # 测试环境档案预填：进入环境门禁时按它跑预检（不再从零自动填充）
+        from .testenv import apply_env_assignments, validate_profile
+
+        try:
+            state["env_profile"] = apply_env_assignments(state.get("env_profile"), set_env)
+        except ValueError as e:
+            console.print(f"[red]×[/] --set-env 参数解析失败: {e}")
+            raise typer.Exit(code=1)
+        bad = validate_profile(state["env_profile"])
+        if bad:
+            console.print("[yellow]![/] --set-env 有非法取值（环境门禁上会要求修正）：" + "；".join(bad))
 
     # 文档摄入：复用 doc_intake 唯一编排（agent 分析优先 → 失败回退本地；
     # 单一小需求文档原文直喂）。web 聊天 / spec 走同一实现，修一处三端生效。
@@ -437,6 +454,10 @@ def cmd_spec(
         None, "--set",
         help="进入 graph 前强制赋值（可多次）：--set req_type=bug_fix --set project_root=/path",
     ),
+    set_env: list[str] = typer.Option(
+        None, "--set-env",
+        help="预填测试环境档案（可多次）：--set-env platform=windows --set-env encoding=gbk",
+    ),
 ) -> None:
     """一次性自动全流程：读需求文档 → 无人工评审跑完全链路 → 本地导出用例 CSV + 全过程 MD。
 
@@ -458,6 +479,7 @@ def cmd_spec(
             doc,
             out_dir=out,
             set_fields=set_fields,
+            set_env=set_env,
             thread_id=thread_id,
             console=console,
             api_docs=api_doc,
@@ -528,6 +550,147 @@ def cmd_export(
         return
     for f in files:
         console.print(f"[green]✓[/] 导出 → [bold]{f}[/]")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 测试环境档案（env profile）：show / set / check
+# ═══════════════════════════════════════════════════════════════════
+
+env_app = typer.Typer(help="测试环境档案（指导测试的执行条件）：show / set / check")
+app.add_typer(env_app, name="env")
+
+
+@env_app.command("show")
+def env_show(
+    thread_id: str = typer.Option(None, "--id", help="会话 id；不传则展示档案字段说明"),
+    as_json: bool = typer.Option(False, "--json", help="输出 JSON（存档 / 进 prompt 用）"),
+) -> None:
+    """查看测试环境档案：平台 / 部署形态 / 组件操作方式 / 数据库 / 变更范围 / 工具链 / 禁止事项 / 编码。"""
+    from .testenv import ENV_FIELD_SPEC, env_fields, normalize_profile, public_profile
+
+    if not thread_id:
+        console.print("[dim]未指定 --id：以下是档案字段说明；查看某会话的档案：devflow env show --id <tid>[/]")
+        for spec in ENV_FIELD_SPEC:
+            console.print(f"  [cyan]{spec['key']}[/]（{spec['label']}）：{spec.get('hint', '')}")
+        return
+    if not _thread_exists(thread_id):
+        console.print(f"[red]×[/] 找不到 thread_id=[bold]{thread_id}[/]")
+        raise typer.Exit(code=1)
+    vals = build_graph_with_providers().get_state(_config(thread_id=thread_id)).values or {}
+    profile = normalize_profile(vals.get("env_profile"))
+    if as_json:
+        console.print(JSON(json.dumps(
+            {"profile": public_profile(profile), "preflight": vals.get("env_preflight")},
+            ensure_ascii=False, indent=2, default=str,
+        )))
+        return
+    console.print(Panel(
+        f"决策：{vals.get('env_decision') or '（未确认）'} · "
+        f"已确认：{'是' if vals.get('env_confirmed') else '否'}",
+        title=f"测试环境档案 · {thread_id}", border_style="cyan",
+    ))
+    _print_env_fields({"fields": env_fields(profile), "errors": vals.get("env_errors") or []})
+    _print_preflight(vals.get("env_preflight"))
+
+
+@env_app.command("set")
+def env_set(
+    thread_id: str = typer.Argument(..., help="会话 id"),
+    sets: list[str] = typer.Option(None, "--set", "-s", help="key=value（可多次）：platform=windows"),
+    adopt: list[str] = typer.Option(None, "--adopt", help="采纳常见禁止事项（可多次）：no_powershell"),
+    recheck: bool = typer.Option(True, "--recheck/--no-recheck", help="改完立即重跑预检并展示"),
+) -> None:
+    """就地修改会话的测试环境档案。
+
+    改动会清掉「已确认」标记并重跑预检：流程下次经过环境门禁时会按新档案重新确认。
+    支持点路径（change_scope.base_ref=abc1234）与 k=v 行（databases="name=o port=3306"）。
+    """
+    from .nodes.env_review import env_review_payload
+    from .preflight import run_preflight
+    from .testenv import (
+        adopt_prohibition, apply_env_assignments, env_fields, normalize_profile, validate_profile,
+    )
+
+    if not _thread_exists(thread_id):
+        console.print(f"[red]×[/] 找不到 thread_id=[bold]{thread_id}[/]")
+        raise typer.Exit(code=1)
+    if not sets and not adopt:
+        console.print("[yellow]![/] 没有要修改的内容：用 --set key=value 或 --adopt <禁止事项 id>")
+        raise typer.Exit(code=1)
+    graph = build_graph_with_providers()
+    vals = graph.get_state(_config(thread_id=thread_id)).values or {}
+    profile = normalize_profile(vals.get("env_profile"))
+    try:
+        profile = apply_env_assignments(profile, sets or [])
+    except ValueError as e:
+        console.print(f"[red]×[/] --set 解析失败: {e}")
+        raise typer.Exit(code=1)
+    for pid in adopt or []:
+        profile = adopt_prohibition(profile, pid)
+    errors = validate_profile(profile)
+    report = None
+    if recheck:
+        report = run_preflight(profile, vals.get("requirement") or {}, with_versions=False)
+    patch: dict[str, Any] = {
+        "env_profile": profile, "env_confirmed": False, "env_decision": None, "env_errors": [],
+        "env_preflight": report,
+    }
+    graph.update_state(_config(thread_id=thread_id), patch)
+    payload = env_review_payload({
+        "requirement": vals.get("requirement") or {}, "env_profile": profile,
+        "env_preflight": report, "env_errors": [],
+    })
+    _print_env_fields({"fields": env_fields(profile), "errors": errors})
+    if report is not None:
+        _print_preflight(report)
+    if errors:
+        console.print("[yellow]![/] 存在非法取值（环境门禁会要求修正）：" + "；".join(errors))
+        raise typer.Exit(code=1)
+    console.print("[green]✓[/] 档案已更新；流程下次经过环境门禁时会按新档案重新确认")
+
+
+@env_app.command("check")
+def env_check(
+    thread_id: str = typer.Option(None, "--id", help="按会话的档案 + 需求跑预检"),
+    project_root: str = typer.Option(None, "--project-root", help="不绑定会话：按这个项目根临时组档案"),
+    sets: list[str] = typer.Option(None, "--set-env", help="临时覆盖档案字段（可多次）"),
+    no_versions: bool = typer.Option(False, "--no-versions", help="不逐个工具取版本号（更快）"),
+) -> None:
+    """测试前环境预检（不调 LLM）：工具链是否就位 / 编码是否确认 / 变更范围能否解析 / 地址是否可达。
+
+    结论不通过（有 × 项）时退出码为 1，便于脚本在动测试前拦截。
+    """
+    from .preflight import run_preflight
+    from .testenv import apply_env_assignments, empty_profile, seed_profile
+
+    if not thread_id and not project_root:
+        console.print("[red]×[/] 至少给 --id <会话> 或 --project-root <项目路径>")
+        raise typer.Exit(code=1)
+    if thread_id:
+        if not _thread_exists(thread_id):
+            console.print(f"[red]×[/] 找不到 thread_id=[bold]{thread_id}[/]")
+            raise typer.Exit(code=1)
+        vals = build_graph_with_providers().get_state(_config(thread_id=thread_id)).values or {}
+        req = vals.get("requirement") or {}
+        profile = vals.get("env_profile") or seed_profile(req) or empty_profile()
+    else:
+        req = {"project_root": project_root, "existing_code_accessible": True,
+               "target_modules": [], "project_context": "env check"}
+        profile = seed_profile(req) or empty_profile()
+    try:
+        profile = apply_env_assignments(profile, sets or [])
+    except ValueError as e:
+        console.print(f"[red]×[/] --set-env 解析失败: {e}")
+        raise typer.Exit(code=1)
+    report = run_preflight(profile, req, with_versions=not no_versions)
+    console.print(
+        f"[dim]自动化模式：{(report.get('mode') or {}).get('label', '—')} · "
+        f"生效编码：{(report.get('encoding') or {}).get('label', '—')} · "
+        f"行尾：{report.get('newline', '—')}[/]"
+    )
+    _print_preflight(report)
+    if not report.get("ok"):
+        raise typer.Exit(code=1)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -857,6 +1020,7 @@ def _interactive_loop(tid: str, *, full: bool = False) -> None:
             or "graph_type_select" in next_nodes
             or "review" in next_nodes
             or "graph_review" in next_nodes
+            or "env_review" in next_nodes
             or "checklist_route_gate" in next_nodes
         ):
             # 人工门禁中断：requirement_review=制图前确认需求；graph_type_select=选图种类；
@@ -896,8 +1060,24 @@ def _interactive_loop(tid: str, *, full: bool = False) -> None:
                     reason = f"  [dim]{c['reason']}[/]" if c.get("reason") else ""
                     lines.append(f"  {star} {i}. [bold]{c['label']}[/] ({c['id']}) —— {c['desc']}{reason}")
                 lines.append("  [dim]直接回车 = 流程图（默认）[/]")
+                if no_code:
+                    lines.append("  [dim]skip = 跳过制图，直接设计测试用例（未提供项目代码时可用）[/]")
                 gate_panel = Panel("\n".join(lines), title="制图前 · 图种类选择", border_style="cyan")
                 prompt_label = "图种类"
+            elif "env_review" in next_nodes:
+                from .testenv import gate_summary
+
+                preflight = snap.get("env_preflight") or {}
+                mode_label = ((preflight.get("mode") or {}).get("label")) or "待预检"
+                lines = [
+                    "[bold]自动化要动手了，先确认测试环境档案（平台 / 部署形态 / 操作方式 / 数据库 / "
+                    "变更范围 / 编码 / 禁止事项）：[/]",
+                    f"  自动化模式：{mode_label}",
+                    f"  预检：{gate_summary(preflight)}",
+                    "  [dim]确认后按该档案生成与执行测试；改档案后需重新预检[/]",
+                ]
+                gate_panel = Panel("\n".join(lines), title="测试环境确认（指导测试的执行条件）", border_style="cyan")
+                prompt_label = "环境确认"
             elif "graph_review" in next_nodes:
                 approve_hint = (
                     "直接进入端到端测试用例设计（未提供项目代码）" if no_code
@@ -928,6 +1108,9 @@ def _interactive_loop(tid: str, *, full: bool = False) -> None:
             _print_stage_report(snap)
             if "checklist_route_gate" in next_nodes:
                 _run_checklist_route_gate(graph, tid, snap)
+                continue
+            if "env_review" in next_nodes:
+                _run_env_gate(graph, tid, snap)
                 continue
             if "requirement_review" in next_nodes:
                 # 需求确认门禁：回车=确认；reject=驳回；field=value 就地修改后确认
@@ -965,11 +1148,12 @@ def _interactive_loop(tid: str, *, full: bool = False) -> None:
                 _resume_from_interrupt(graph, tid, decision, gate="requirement_review")
                 continue
             if "graph_type_select" in next_nodes:
-                # 图种类门禁：序号 / 种类 id / 中文名均可，空 = 默认 flowchart
+                # 图种类门禁：序号 / 种类 id / 中文名均可，空 = 默认 flowchart；
+                # skip = 跳过制图（仅需求模式：直接进清单路由与测试设计）
                 try:
                     raw = console.input(
                         f"[bold yellow]{prompt_label}[/] "
-                        f"(1-{len(candidates)} / id / 回车=默认) > "
+                        f"(1-{len(candidates)} / id / skip{' 可用' if no_code else ''} / 回车=默认) > "
                     ).strip()
                 except (EOFError, KeyboardInterrupt):
                     console.print("\n[dim]已退出（下次可用 devflow resume 继续）[/]")
@@ -977,6 +1161,11 @@ def _interactive_loop(tid: str, *, full: bool = False) -> None:
                 if raw and raw.lower() in (":q", ":quit", ":exit"):
                     console.print(f"[dim]已退出（下次可用 devflow resume {tid} 继续）[/]")
                     return
+                if raw.lower() == "skip" and no_code:
+                    _resume_from_interrupt(
+                        graph, tid, {"decision": "skip"}, gate="graph_type_select"
+                    )
+                    continue
                 if not raw:
                     decision = "flowchart"
                 elif raw.isdigit() and 1 <= int(raw) <= len(candidates):
@@ -1173,6 +1362,132 @@ def _render_event(event: dict) -> None:
                 f"[cyan]ℹ[/] 测试: passed={run.get('passed', 0)} "
                 f"failed={run.get('failed', 0)} coverage={run.get('coverage_pct', 0)}%"
             )
+        elif kind == "test_scripts":
+            if payload.get("generated"):
+                console.print(
+                    f"[green]✓[/] 自动化脚本已生成：{len(payload.get('files') or [])} 个文件 → "
+                    f"[bold]{payload.get('dir')}[/]（run_tests.bat / run_tests.sh）"
+                )
+            elif payload.get("reason"):
+                console.print(f"[dim]— 自动化脚本未生成：{payload['reason']}[/]")
+
+
+def _env_field_value_text(field: dict[str, Any]) -> str:
+    """档案字段 → 终端单行展示（多行 kv 只显示首行 + 条数）。"""
+    val = field.get("value")
+    if isinstance(val, list):
+        return "；".join(str(x) for x in val) if val else "（空）"
+    text = "" if val is None else str(val)
+    if not text.strip():
+        return "（空）"
+    lines = text.splitlines()
+    if len(lines) > 1:
+        return lines[0] + f" …（{len(lines)} 行）"
+    return text
+
+
+def _print_env_fields(payload: dict[str, Any]) -> None:
+    lines: list[str] = []
+    for f in payload.get("fields") or []:
+        mark = " [yellow](自动探测)[/]" if f.get("auto") else ""
+        lines.append(f"  [cyan]{f['label']}[/]{mark}: {_env_field_value_text(f)}")
+    errors = payload.get("errors") or []
+    if errors:
+        lines.append("[red]✗ 上次修改有误（改对后确认）：[/] " + "；".join(errors))
+    console.print(Panel("\n".join(lines), title="测试环境档案", border_style="cyan"))
+
+
+def _print_preflight(report: dict[str, Any] | None) -> None:
+    """预检报告 → 终端表（状态 / 检查项 / 详情）。"""
+    report = report or {}
+    checks = report.get("checks") or []
+    if not checks:
+        console.print("[dim]（未执行环境预检）[/]")
+        return
+    icons = {"ok": "[green]✓[/]", "warn": "[yellow]![/]", "fail": "[red]×[/]",
+             "skip": "[dim]—[/]", "unknown": "[magenta]?[/]"}
+    table = Table(title=report.get("summary") or "环境预检")
+    table.add_column("", width=3)
+    table.add_column("检查项", width=22)
+    table.add_column("详情")
+    for c in checks:
+        detail = str(c.get("detail") or "")
+        if c.get("hint"):
+            detail += f"\n[dim]↳ {c['hint']}[/]"
+        table.add_row(icons.get(c.get("status"), "?"), str(c.get("label") or c.get("id")), detail)
+    console.print(table)
+
+
+def _run_env_gate(graph, tid: str, snap: dict) -> None:
+    """环境确认门禁（CLI）：档案 + 预检报告 → 确认 / 重新预检 / 跳过，可就地改档案。
+
+    交互：
+      回车       确认当前档案（进代码检索 / 测试设计）
+      skip       不确认、不提供环境信息，知悉风险继续
+      recheck    按当前档案重新跑一遍预检
+      help       查看字段说明
+      field=value 就地修改后确认（多条用 ; 分隔，如 platform=windows;encoding=gbk）
+    """
+    from .nodes.env_review import env_review_payload
+    from .testenv import ENV_FIELD_SPEC
+
+    payload = env_review_payload({
+        "requirement": snap.get("requirement") or {},
+        "env_profile": snap.get("env_profile"),
+        "env_preflight": snap.get("env_preflight"),
+        "env_errors": snap.get("env_errors") or [],
+    })
+    auto = payload.get("automation") or {}
+    console.print(Panel(
+        "[bold]自动化要动手了：先确认测试环境档案。[/]\n"
+        f"  自动化模式：{auto.get('label', '—')}——{auto.get('reason', '')}\n"
+        f"  预检：{payload.get('summary', '')}",
+        title="测试环境确认（指导测试的执行条件）", border_style="cyan",
+    ))
+    _print_env_fields(payload)
+    _print_preflight(payload.get("preflight"))
+    suggestions = (payload.get("suggestions") or [])[:4]
+    if suggestions:
+        console.print("[dim]可采纳的常见禁止事项（env set --adopt <id> 或门禁上 field=prohibitions=...）：[/]")
+        for sug in suggestions:
+            console.print(f"  [dim]· {sug['id']}：{sug['text']}[/]")
+    try:
+        raw = console.input(
+            "[bold yellow]环境确认[/] (回车=确认 / skip / recheck / field=value / help) > "
+        ).strip()
+    except (EOFError, KeyboardInterrupt):
+        console.print("\n[dim]已退出（下次可用 devflow resume 继续）[/]")
+        return
+    if raw.lower() in (":q", ":quit", ":exit"):
+        console.print(f"[dim]已退出（下次可用 devflow resume {tid} 继续）[/]")
+        return
+    if raw.lower() in ("help", "?", "h"):
+        for spec in ENV_FIELD_SPEC:
+            console.print(f"  [cyan]{spec['key']}[/]（{spec['label']}）：{spec.get('hint', '')}")
+        console.print("  [dim]示例：platform=windows; encoding=gbk; "
+                      "databases=name=order_test kind=mysql host=10.0.0.5 port=3306; "
+                      "change_scope.base_ref=abc1234[/]")
+        return  # 下一轮循环重新弹门禁
+    if raw.lower() == "skip":
+        _resume_from_interrupt(graph, tid, {"decision": "skip"}, gate="env_review")
+        return
+    if raw.lower() == "recheck":
+        _resume_from_interrupt(graph, tid, {"decision": "recheck"}, gate="env_review")
+        return
+    patch: dict[str, Any] = {}
+    if raw:
+        for chunk in raw.split(";"):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            try:
+                key, val = _parse_assignment(chunk)
+            except ValueError as e:
+                console.print(f"[red]×[/] {e}")
+                return  # 重新进入门禁，不提交半截修改
+            patch[key] = val
+    resume: Any = {"decision": "confirm", "fields": patch} if patch else "confirm"
+    _resume_from_interrupt(graph, tid, resume, gate="env_review")
 
 
 def _run_checklist_route_gate(graph, tid: str, snap: dict) -> None:
@@ -1304,13 +1619,18 @@ def _resume_from_interrupt(graph, tid: str, decision: str | dict, *, gate: str =
                     elif stage == "clarify" and gate == "requirement_review":
                         console.print("[yellow]![/] 需求未确认，本轮结束；请补充需求后继续")
                     elif stage == "graph" and gate == "graph_type_select":
-                        console.print(f"[green]✓[/] 图种类已选定（{decision}），开始制图")
+                        if isinstance(decision, dict) and str(decision.get("decision") or "").lower() == "skip":
+                            console.print("[green]✓[/] 已跳过制图，直接进入测试用例设计")
+                        else:
+                            console.print(f"[green]✓[/] 图种类已选定（{decision}），开始制图")
                     elif stage == "code":
                         console.print("[yellow]![/] 验收被拒绝，回退到代码生成阶段")
                     elif stage == "test" and gate == "review":
                         console.print("[yellow]![/] 验收被拒绝，回退到测试用例设计")
                     elif stage == "test" and gate == "graph_review":
                         console.print("[green]✓[/] 制图已确认，进入端到端测试用例设计（仅需求模式）")
+                    elif stage in ("search", "test") and gate == "env_review":
+                        console.print("[green]✓[/] 测试环境已确认，按档案指导测试生成与执行")
                     elif stage == "search":
                         console.print("[green]✓[/] 制图已确认，进入代码检索阶段")
                     elif stage == "graph":

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import shutil
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -44,11 +45,12 @@ _FILL_RETRY_WAIT_SEC = 20.0
 
 _sleep = asyncio.sleep  # 测试可替换
 
-# 全链路 6 个 interrupt 门禁 → 自动应答映射（与 web/server.py _GATE_NODES 一致）
+# 全链路 interrupt 门禁 → 自动应答映射（与 web/server.py _GATE_NODES 一致）
 _GATE_NODES = (
     "requirement_review",
     "graph_type_select",
     "graph_review",
+    "env_review",
     "checklist_route_gate",
     "feature_gate",
     "review",
@@ -121,6 +123,17 @@ def decide_gate(gate: str, vals: dict[str, Any]) -> tuple[Any, str]:
 
     if gate == "graph_review":
         return "approve", "制图与需求对齐检查通过（自动放行）"
+
+    if gate == "env_review":
+        pre = vals.get("env_preflight") or {}
+        counts = pre.get("counts") or {}
+        mode_label = (pre.get("mode") or {}).get("label") or "待预检"
+        if not pre.get("ran"):
+            return "confirm", f"环境门禁自动确认（{mode_label}；预检未执行：会话没有环境信息）"
+        return "confirm", (
+            f"环境门禁自动确认（{mode_label}；预检 {counts.get('ok', 0)} 项通过 / "
+            f"{counts.get('warn', 0)} 项警告 / {counts.get('fail', 0)} 项未通过）"
+        )
 
     if gate == "checklist_route_gate":
         route = vals.get("checklist_route") or {}
@@ -374,6 +387,7 @@ def run_spec(
     *,
     out_dir: Path = Path("./artifacts"),
     set_fields: list[str] | None = None,
+    set_env: list[str] | None = None,
     thread_id: str | None = None,
     console: Any = None,
     api_docs: list[str] | None = None,
@@ -452,6 +466,12 @@ def run_spec(
         if set_fields:
             state["requirement"] = apply_assignments(state["requirement"], set_fields)
             journal.record("set", fields=set_fields)
+        if set_env:
+            # 测试环境档案预填：自动模式在环境门禁上按它跑预检并自动确认
+            from .testenv import apply_env_assignments
+
+            state["env_profile"] = apply_env_assignments(None, set_env)
+            journal.record("set_env", fields=set_env)
         if intake.doc_manifest is not None:
             state["doc_manifest"] = intake.doc_manifest
         if intake.mode == "agent":
@@ -701,6 +721,40 @@ def render_spec_md(
         lines.append(f"| {label} | {_md_cell(shown)} | {_req_field_source_label(sources.get(key, ''))} |")
     lines.append("")
 
+    # ── 测试环境档案（执行条件）：平台 / 部署形态 / 组件 / 数据库 / 变更范围 / 编码 / 禁止事项 ──
+    env_profile = vals.get("env_profile") or {}
+    env_pre = vals.get("env_preflight") or {}
+    if env_profile:
+        from .testenv import effective_encoding, encoding_label  # noqa: F401 - encoding_label 供可读
+        from .testenv import env_fields as _env_fields
+
+        lines += ["### 测试环境档案（指导测试的执行条件）", ""]
+        mode = (env_pre.get("mode") or {})
+        enc = (env_pre.get("encoding") or {})
+        lines += [
+            f"- 自动化模式：{mode.get('label') or '—'}"
+            + ("（可本机执行）" if mode.get("executable") else "（本机不代跑，只产出用例 / 脚本）"),
+            f"- 生效编码：{enc.get('label') or '—'} · 行尾：{env_pre.get('newline') or '—'}",
+        ]
+        if env_pre.get("ran"):
+            counts = env_pre.get("counts") or {}
+            lines.append(
+                f"- 环境预检：{counts.get('ok', 0)} 项通过 / {counts.get('warn', 0)} 项警告 / "
+                f"{counts.get('fail', 0)} 项未通过 / {counts.get('unknown', 0)} 项需在目标机确认"
+            )
+            bad = [c for c in (env_pre.get("checks") or []) if c.get("status") in ("fail", "warn")]
+            if bad:
+                lines.append("- 预检未通过 / 警告项：")
+                lines += [f"  - {c.get('label')}：{_md_cell(c.get('detail'))}" for c in bad[:10]]
+        lines += ["", "| 档案字段 | 值 |", "|---|---|"]
+        for f in _env_fields(env_profile):
+            shown = str(f.get("value") or "")
+            if not shown.strip():
+                continue
+            shown = shown.replace("\n", "；")
+            lines.append(f"| {f['label']} | {_md_cell(shown)} |")
+        lines.append("")
+
     # ── 自动决策时间线 ────────────────────────────────────────────
     lines += ["## 2. 自动决策时间线", "", "| 时间 | 环节 | 自动决策 | 理由 |", "|---|---|---|---|"]
     for e in journal.entries:
@@ -852,6 +906,32 @@ def export_artifacts(state: dict[str, Any], out_dir: Path) -> list[Path]:
     if state.get("test_report"):
         p = out_dir / "test_report.json"
         p.write_text(json.dumps(state["test_report"], ensure_ascii=False, indent=2), encoding="utf-8")
+        written.append(p)
+
+    # 按测试环境生成的自动化脚本（pytest 套件 + 运行器）：随交付物一起带走
+    scripts = state.get("test_scripts") or {}
+    if scripts:
+        p = out_dir / "test_scripts.json"
+        p.write_text(json.dumps(scripts, ensure_ascii=False, indent=2), encoding="utf-8")
+        written.append(p)
+        sdir = Path(str(scripts.get("dir") or ""))
+        if scripts.get("generated") and sdir.is_dir():
+            dest = out_dir / "scripts"
+            shutil.copytree(sdir, dest, dirs_exist_ok=True)
+            written.append(dest)
+
+    # 测试环境档案（指导测试的执行条件）与预检报告：与需求一起打包带走
+    if state.get("env_profile"):
+        from .testenv import public_profile
+
+        p = out_dir / "env_profile.json"
+        p.write_text(json.dumps(public_profile(state["env_profile"]), ensure_ascii=False, indent=2),
+                     encoding="utf-8")
+        written.append(p)
+    if state.get("env_preflight"):
+        p = out_dir / "env_preflight.json"
+        p.write_text(json.dumps(state["env_preflight"], ensure_ascii=False, indent=2, default=str),
+                     encoding="utf-8")
         written.append(p)
 
     return written

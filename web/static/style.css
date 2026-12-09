@@ -176,13 +176,14 @@ body {
 .panel-title .count { color: var(--ink-4); letter-spacing: 0; }
 
 /* ── 表单 ─────────────────────────────────────────── */
-textarea, input[type="text"], input:not([type]) {
+textarea, input[type="text"], input:not([type]), select {
   width: 100%; padding: 9px 11px;
   background: var(--surface); border: 1px solid var(--border); border-radius: 9px;
   color: var(--ink); font: inherit; resize: none; outline: none;
   transition: border-color .15s;
 }
-textarea:focus, input:focus { border-color: var(--border-2); }
+select { cursor: pointer; appearance: auto; }
+textarea:focus, input:focus, select:focus { border-color: var(--border-2); }
 textarea::placeholder, input::placeholder { color: var(--ink-4); }
 #chatInput { font-size: 13.5px; line-height: 1.6; }
 
@@ -601,13 +602,19 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 /* 运行配置弹层 */
 .cfg-pop {
   position: absolute; bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%);
-  z-index: 60; width: 560px; max-width: 94vw;
+  z-index: 60; width: 620px; max-width: 94vw; max-height: calc(100vh - 150px); overflow-y: auto;
   background: var(--surface); border: 1px solid var(--border-2); border-radius: 14px;
   box-shadow: var(--shadow); padding: 16px 18px;
   animation: rise .2s cubic-bezier(.2, .9, .3, 1);
 }
 .cfg-head { font: 600 12px/1 inherit; margin-bottom: 13px; display: flex; align-items: center; gap: 8px; }
 .cfg-foot { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+.cfg-subhead {
+  margin: 6px 0 10px; padding-top: 12px; border-top: 1px dashed var(--border);
+  font: 600 11px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: .05em; color: var(--ink-2);
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
 
 /* ── 门禁模态 ─────────────────────────────────────── */
 .gate-overlay {
@@ -670,6 +677,7 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 }
 .gt-card:hover { background: var(--hl); border-color: var(--ink-3); transform: translateY(-1px); }
 .gt-card.recommended { border-color: var(--ink-3); box-shadow: inset 0 0 0 1px var(--ink-3); }
+.gt-card.gt-skip { border-style: dashed; color: var(--ink-2); }
 .gt-head { display: flex; align-items: center; gap: 8px; }
 .gt-icon { font-size: 13px; color: var(--ink-2); }
 .gt-label { font-weight: 600; font-size: 13.5px; }
@@ -1102,6 +1110,25 @@ body.libpage { overflow: hidden; display: flex; flex-direction: column; }
 .lib-cases-actions { display: flex; gap: 6px; }
 .lib-drawer-body .case-thread { color: var(--ink-3); font-size: 11.5px; }
 .lib-drawer-body .case-row .prio { margin: 0 2px; }
+
+/* 文本提取用例模板（用例库页签）：输入表单 + 解析结果勾选表格 */
+.case-extract-form { display: flex; flex-direction: column; gap: 8px; }
+.case-extract-ta {
+  width: 100%; resize: vertical; min-height: 160px;
+  font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: var(--surface-2); color: var(--ink);
+  border: 1px solid var(--border-2); border-radius: 10px; padding: 10px 12px;
+}
+.case-extract-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.case-extract-all { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12.5px; cursor: pointer; }
+.case-extract-item { display: flex; flex-direction: column; gap: 2px; }
+.case-extract-detail {
+  font-size: 11.5px; line-height: 1.55; color: var(--ink-3);
+  padding: 2px 0 4px 26px; overflow-wrap: anywhere;
+}
+.case-extract-detail .ced-meta { color: var(--ink-2); }
+.case-extract-actions { flex-wrap: wrap; align-items: center; }
+.case-extract-actions .dl-input { flex: 1; min-width: 140px; max-width: 260px; }
 .lib-drawer-body {
   flex: 1; min-height: 0; overflow-y: auto;
   display: flex; flex-direction: column; gap: 4px;
@@ -1189,3 +1216,55 @@ mark.lib-hl {
 }
 .doc-chip-btn:hover { color: var(--ink); border-color: var(--ink-3); background: var(--hl); }
 .doc-chip-btn.primary { color: var(--ink); border-color: var(--ink-3); }
+
+/* ── 测试环境门禁 / 档案卡（env_review + artifact.env）──────── */
+.env-wrap { display: flex; flex-direction: column; gap: 12px; }
+.env-mode { font-size: 12px; line-height: 1.6; color: var(--ink-2); }
+.env-err { color: var(--err); }
+.env-pre {
+  border: 1px solid var(--border); border-radius: 11px; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 8px; background: var(--surface-2);
+}
+.env-sum { font-size: 11.5px; font-weight: 600; line-height: 1.55; color: var(--ink-2); }
+.env-check-list { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow: auto; }
+.env-check { display: flex; gap: 8px; align-items: flex-start; font-size: 11.5px; line-height: 1.55; }
+.env-ico { width: 14px; flex: none; text-align: center; color: var(--ink-3); }
+.env-check.ok .env-ico { color: #3c9a5f; }
+.env-check.warn .env-ico { color: #c99a2e; }
+.env-check.fail .env-ico { color: var(--err); }
+.env-check.unknown .env-ico { color: #7a6fb0; }
+.env-check-body { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.env-check-label { font-weight: 600; flex: none; }
+.env-check-detail { color: var(--ink-2); }
+.env-check-hint { flex-basis: 100%; font-size: 10.5px; color: var(--ink-4); }
+.env-fields .rr-row { padding: 8px 10px; }
+.env-sug { display: flex; flex-direction: column; gap: 6px; }
+.env-sug-title { font-size: 11px; color: var(--ink-3); }
+.env-sug-btn {
+  text-align: left; font-size: 11.5px; line-height: 1.5; padding: 7px 10px;
+  border: 1px dashed var(--border-2); border-radius: 9px; background: transparent;
+  color: var(--ink-2); cursor: pointer;
+}
+.env-sug-btn:hover { border-style: solid; color: var(--ink); }
+.env-sug-btn.is-adopted { border-style: solid; opacity: .5; cursor: default; }
+.env-recheck { align-self: flex-start; }
+select.rr-input { appearance: auto; padding: 6px 8px; }
+.env-card .env-chips {
+  padding: 10px 15px 0; font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; color: var(--ink-3);
+}
+.env-card .env-sum { padding: 8px 15px 0; }
+.env-card .env-check-list { padding: 6px 15px 0; }
+.env-bits { display: flex; flex-direction: column; gap: 3px; padding: 10px 15px 14px; }
+.env-bit { font-size: 11.5px; line-height: 1.5; color: var(--ink-2); }
+
+
+/* ── 自动化测试脚本卡（artifact.test_scripts）──────────── */
+.scripts-body { padding: 12px 15px; display: flex; flex-direction: column; gap: 8px; }
+.scripts-files { display: flex; flex-direction: column; gap: 4px; }
+.scripts-file {
+  display: flex; gap: 8px; justify-content: space-between; align-items: baseline;
+  font-size: 11.5px; color: var(--ink-2); border-bottom: 1px dashed var(--border);
+  padding-bottom: 3px;
+}
+.scripts-kind { color: var(--ink-4); font: 10px/1.4 ui-monospace, "SF Mono", Menlo, monospace; }
+.scripts-actions { display: flex; gap: 8px; }

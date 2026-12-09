@@ -31,6 +31,17 @@ from pathlib import Path
 from typing import Any
 
 from ..config import settings
+from ..encoding import (
+    EncodingError,
+    can_encode,
+    convert_newlines,
+    decode_best_effort,
+    detect_bytes_encoding,
+    encode_text,
+    encoding_label,
+    encoding_regression,
+    read_text_detected,
+)
 from ..errors import (
     CliAuthError,
     CliExitError,
@@ -55,6 +66,10 @@ from .base import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 编码守卫的改写前快照上限（防大仓库把内存撑爆）
+_SNAPSHOT_MAX_FILES = 200
+_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024
 
 PI_NPM_PACKAGE = "@mariozechner/pi-coding-agent"
 """setup 向导引导语与错误提示共用，改包名只动这里。"""
@@ -313,8 +328,13 @@ class PiEditProvider(PiProviderBase, CodeEditProvider):
               '{"summary": str, "open_issues": [str]}'
         )
         before = await self._git_status(project_root)
+        snapshot = self._snapshot_dirty(project_root, before)
         raw = await self._run_pi(project_root, prompt)
         changes = await self._collect_changes(project_root, before)
+        guard_notes = (
+            await self._guard_encodings(project_root, changes, snapshot)
+            if settings.ENCODING_GUARD_ENABLED else []
+        )
         summary = _extract_json_payload(raw) if raw else None
         if isinstance(summary, dict) and summary.get("open_issues"):
             logger.info("pi_edit open_issues: %s", summary["open_issues"])
@@ -323,12 +343,122 @@ class PiEditProvider(PiProviderBase, CodeEditProvider):
             lint, lint_passed = await self._run_ruff(
                 project_root, [c.get("file_path", "") for c in changes]
             )
-        return {
+        result: dict[str, Any] = {
             "session_id": session_id,
             "changes": changes,
             "lint": lint,
             "lint_passed": lint_passed,
         }
+        if guard_notes:
+            # 编码守卫动作说明（修复/还原了哪些文件）：节点转进通知渠道，不进对话
+            result["encoding_guard"] = guard_notes
+        return result
+
+    # ── 编码守卫：agent 就地改写后，GBK 等非 UTF-8 文件不能被改坏 ──────
+
+    @staticmethod
+    def _snapshot_dirty(project_root: str, before: str) -> dict[str, bytes]:
+        """pi 运行前就已 dirty 的文件先留一份字节快照（它们没有可当基线的 HEAD）。
+
+        这是用户未提交的改动：agent 若把它们改坏，只能靠快照还原，绝不能用 HEAD 覆盖。
+        """
+        snapshot: dict[str, bytes] = {}
+        for ln in before.splitlines():
+            if len(ln) <= 3:
+                continue
+            path = ln[3:].split(" -> ")[-1].strip()
+            try:
+                f = Path(project_root) / path
+                if f.is_file() and f.stat().st_size <= _SNAPSHOT_MAX_BYTES:
+                    snapshot[path] = f.read_bytes()
+            except OSError:
+                continue
+            if len(snapshot) >= _SNAPSHOT_MAX_FILES:
+                break
+        return snapshot
+
+    async def _git_bytes(self, project_root: str, *args: str) -> bytes:
+        proc = await asyncio.create_subprocess_exec(
+            "git", "-C", project_root, "-c", "core.quotepath=false", *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=30)
+        if proc.returncode != 0:
+            raise RuntimeError(decode_best_effort(stderr_b)[:200])
+        return stdout_b
+
+    async def _guard_encodings(
+        self, project_root: str, changes: list[CodeChange], snapshot: dict[str, bytes]
+    ) -> list[dict[str, str]]:
+        """agent 改写后的编码守卫：可修复的按原编码/原行尾写回，不可恢复的还原并剔除。
+
+        agent 自己的读写工具默认按 UTF-8 处理文件：在 GBK 项目里改一个带中文的脚本，
+        原中文会被替换成 U+FFFD（读的时候就已经丢了），或整文件被重新编码成 UTF-8、
+        CRLF 被统一成 LF。对比基线 = 改写前的字节：pi 运行前就 dirty 的用快照，干净
+        文件用 HEAD。返回说明条目 [{path, kind, action, detail}]。
+        """
+        notes: list[dict[str, str]] = []
+        keep: list[CodeChange] = []
+        for ch in changes:
+            path = str(ch.get("file_path") or "")
+            if ch.get("action") != "update" or not path:
+                keep.append(ch)
+                continue
+            base = snapshot.get(path)
+            if base is None:
+                try:
+                    base = await self._git_bytes(project_root, "show", f"HEAD:{path}")
+                except Exception:  # noqa: BLE001 - 非 git 仓库 / 文件未入库：无基线可比
+                    keep.append(ch)
+                    continue
+            dest = Path(project_root) / path
+            try:
+                after = dest.read_bytes()
+            except OSError:
+                keep.append(ch)
+                continue
+            reg = encoding_regression(base, after)
+            if reg is None:
+                keep.append(ch)
+                continue
+            detail = f"{encoding_label(reg.before)} → {encoding_label(reg.after)}"
+            repaired = False
+            if not reg.fatal and reg.after_text is not None:
+                # 目标口径：编码回到改写前（纯 ASCII 基线没有倾向 → 保持现状）；
+                # 行尾回到改写前占多数的风格
+                base_info = detect_bytes_encoding(base)
+                want_enc = (
+                    reg.before if base_info.non_ascii and base_info.writable else reg.after
+                )
+                text = reg.after_text
+                if "newlines_changed" in reg.issues and reg.before_newline:
+                    text = convert_newlines(text, reg.before_newline)
+                if can_encode(text, want_enc):
+                    dest.write_bytes(encode_text(text, want_enc))
+                    repaired = True
+                    ch["content_after"] = (
+                        self._read_file(project_root, path) or ch.get("content_after")
+                    )
+            if repaired:
+                notes.append({
+                    "path": path, "kind": ",".join(reg.issues), "action": "repaired",
+                    "detail": f"{detail}，已按原编码/原行尾写回",
+                })
+                keep.append(ch)
+            else:
+                # 不可恢复（中文已被替换成 U+FFFD）/ 修复写不回去：还原改写前字节，
+                # 该文件的本次改动剔除（不让坏内容进落盘环节）
+                dest.write_bytes(base)
+                notes.append({
+                    "path": path, "kind": ",".join(reg.issues) or "corrupted",
+                    "action": "restored",
+                    "detail": f"{detail}，内容已损坏，已还原改写前内容（本次改动未采纳）",
+                })
+        if notes:
+            logger.warning("pi 改写触发了编码守卫: %s", notes)
+        changes[:] = keep
+        return notes
 
     # ── git 变更集采集（非 git 仓库全部降级为空，不阻断主流程）──────
     async def _git_status(self, project_root: str) -> str:
@@ -378,22 +508,26 @@ class PiEditProvider(PiProviderBase, CodeEditProvider):
         return changes
 
     async def _git(self, project_root: str, *args: str) -> str:
-        proc = await asyncio.create_subprocess_exec(
-            "git", "-C", project_root, *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=30)
-        if proc.returncode != 0:
-            raise RuntimeError(stderr_b.decode("utf-8", errors="replace")[:200])
-        return stdout_b.decode("utf-8", errors="replace")
+        """跑一条 git 命令取 stdout 文本。
+
+        core.quotepath=false：中文路径原样输出（默认会转成 \\344 八进制转义）；
+        输出尽力解码（UTF-8 → GB18030）：中文 Windows 上 git 的本地化信息是 GBK。
+        """
+        return decode_best_effort(await self._git_bytes(project_root, *args))
 
     @staticmethod
     def _read_file(project_root: str, rel_path: str) -> str | None:
+        """按探测编码读文件。
+
+        不能 utf-8 + errors="replace"：GBK 老文件的中文会全部变成 U+FFFD，再经
+        content_after 整文件回写就把原文件改坏了。编码无法安全判定时返回 None，
+        交回 diff 路径（落盘预检会明确拒绝，不会静默写坏）。
+        """
         try:
-            return (Path(project_root) / rel_path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            text, _, _ = read_text_detected(Path(project_root) / rel_path)
+        except (OSError, EncodingError):
             return None
+        return text
 
     # ── lint：ruff 装了才跑，只查本次变更文件 ────────────────────────
     async def _run_ruff(
@@ -461,6 +595,7 @@ class PiTestProvider(PiProviderBase, TestGenProvider):
         feature: dict[str, Any] | None = None,
         skill_paths: list[str] | None = None,
         doc_manifest: dict[str, Any] | None = None,
+        env_guidance: str | None = None,
     ) -> TestReport:
         if not project_root:
             from .llm_testgen import LlmTestGenProvider
@@ -477,6 +612,7 @@ class PiTestProvider(PiProviderBase, TestGenProvider):
                 checklists=checklists,
                 feature=feature,
                 doc_manifest=doc_manifest,
+                env_guidance=env_guidance,
             )
         if shutil.which(self.bin_path) is None and not Path(self.bin_path).exists():
             raise PiNotInstalledError(
@@ -498,6 +634,7 @@ class PiTestProvider(PiProviderBase, TestGenProvider):
                 checklists=checklists,
                 skill_paths=skill_paths,
                 doc_manifest=doc_manifest,
+                env_guidance=env_guidance,
             )
         else:
             prompt = (
@@ -514,6 +651,7 @@ class PiTestProvider(PiProviderBase, TestGenProvider):
                     "业务检查清单（用例设计必须逐条核对覆盖）:\n" + checklist_lines + "\n"
                     if checklist_lines else ""
                 )
+                + (env_guidance.strip() + "\n" if env_guidance and env_guidance.strip() else "")
                 + "\n最后只输出一行 JSON（不要代码围栏），结构：\n"
                 '{"test_cases": [{"test_file": str, "test_symbol": str, '
                 '"code_snippet": str, "covered_edges": [str]}], '

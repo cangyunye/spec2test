@@ -18,7 +18,8 @@ question │(可选)
     │    │
     │    ▼
     │ graph_type_select ← 制图前 interrupt 门禁：选逻辑图种类
-    │    │   （flowchart / sequence / state / er，选定后重制图沿用不再询问）
+    │    │   （flowchart / sequence / state / er，选定后重制图沿用不再询问；
+    │    │     skip = 跳过制图——仅需求模式直接进测试设计，无图推进全链路）
     │    ▼
     │ graph_generate ──▶ [DONE: logic_graph 生成结束]
     └──── (循环回到 clarify_extract，等待用户输入后由 stream 驱动继续)
@@ -32,11 +33,15 @@ LangGraph 内部不阻塞等待 I/O。
   ... graph_generate
         │
         ▼
-  graph_review(门禁1) ── approve ──┬─ 有代码 ──▶ code_search ──▶ graph_render ──▶ code_gen
-        │                          └─ 无代码 ──▶ test_gen（仅需求模式：直接设计端到端用例）
+  graph_review(门禁1) ── approve ──┬─ 有代码 ──▶ env_check ─▶ env_review(环境门禁) ─▶ code_search ─▶ graph_render ─▶ code_gen
+        │                          └─ 无代码 ──▶ env_check ─▶ env_review ─▶ test_gen（仅需求模式：直接设计端到端用例）
         └─ reject → graph_generate 重制图
 
-  code_gen ──▶ apply_code ──▶ test_gen ──▶ test_run ──▶ review(门禁2)
+  env_check / env_review：需求解读之后、指导测试之前——先把「在哪测、怎么操作、
+  动哪些代码、什么不能做」立成测试环境档案并预检（工具链 / 编码 / 变更范围 / 可达性 /
+  禁止事项），人确认后再让自动化动手。仅需求模式且没有任何环境信息时静默放行。
+
+  code_gen ──▶ apply_code ──▶ test_gen ──▶ test_script ──▶ test_run ──▶ review(门禁2)
   review reject ──┬─ 有代码 ──▶ code_gen 回修
                  └─ 无代码 ──▶ test_gen 重新设计用例
 
@@ -66,6 +71,8 @@ from .nodes import (
     clarify_extract,
     clarify_validate,
     compress_messages,
+    env_check_node,
+    env_review_node,
     graph_generate,
     graph_review_node,
     graph_type_select,
@@ -75,11 +82,13 @@ from .nodes import (
     make_graph_render_node,
     make_test_gen_node,
     make_test_run_node,
+    make_test_script_node,
     requirement_review_node,
     review_node,
     route_after_code_apply,
     route_after_code_gen,
     route_after_code_search,
+    route_after_env_review,
     route_after_graph_review,
     route_after_requirement_review,
     route_after_review,
@@ -248,6 +257,21 @@ def _route_after_build_question(state: GlobalState) -> str:
     retry_count，cap 永不触发，无限循环。
     """
     return _error_retry_or(state, "clarify_build_question", fallback_label="__end__")
+
+
+def _route_after_graph_type_select(state: GlobalState) -> str:
+    """图种类门禁后：用户选跳过制图（仅需求模式）→ 直接进清单路由+测试设计。
+
+    跳过只对无项目代码开放（graph_type_select 节点已守卫，这里再保险）：
+    代码模式的检索/渲染/生成消费图结构，没有图无法推进——即便 state 里残留
+    skip_graph=True 也强制回制图路径。
+    """
+    if state.get("skip_graph"):
+        from .schemas import has_project_code
+
+        if not has_project_code(state.get("requirement")):
+            return "skip_to_design"
+    return "generate"
 
 
 def _route_after_graph_generate(state: GlobalState) -> str:
@@ -428,8 +452,16 @@ def build_graph():
     # abort 汇点：落死信 → END
     workflow.add_edge("dead_letter_drain", END)
 
-    # 图种类已选定 → 制图（graph_type 未选时该节点不会走到这里：interrupt 已挂起）
-    workflow.add_edge("graph_type_select", "graph_generate")
+    # 图种类已选定 → 制图（graph_type 未选时该节点不会走到这里：interrupt 已挂起）；
+    # 阶段一 MVP 图无下游设计环节，跳过制图 = 本轮直接结束
+    workflow.add_conditional_edges(
+        "graph_type_select",
+        _route_after_graph_type_select,
+        {
+            "generate": "graph_generate",
+            "skip_to_design": END,
+        },
+    )
 
     # 制图结果 → 推进 / 重试 / abort
     workflow.add_conditional_edges(
@@ -457,8 +489,9 @@ def build_graph_with_providers(providers: Providers | None = None):
     与 build_graph() 的区别：
       - graph_generate 后不再直接 END，而是进入制图门禁 graph_review
       - 门禁 approve 后按是否提供项目代码分流（schemas.has_project_code）：
-          有代码 → code_search → graph_render → code_gen → apply_code → checklist_route → test_gen
-          无代码 → checklist_route → test_gen（仅需求模式：基于需求+逻辑图设计端到端测试用例）
+          有代码 → env_check → env_review（环境门禁）→ code_search → graph_render → code_gen → apply_code → checklist_route → test_gen
+          无代码 → env_check → env_review → checklist_route → test_gen（仅需求模式：基于需求+逻辑图设计端到端测试用例）
+          （跳过制图同样经 env_check / env_review 进清单路由）
       - checklist_route：进入测试设计前先按需求路由 .checklist 业务清单库，
         有候选才弹确认门禁（勾选后注入用例设计）；空库/无匹配/已路由静默放行
       - 终审 review 的 reject 同样分流：代码模式回 code_gen；仅需求模式回 test_gen
@@ -494,6 +527,9 @@ def build_graph_with_providers(providers: Providers | None = None):
     workflow.add_node("code_search", make_code_search_node(p))
     workflow.add_node("graph_render", make_graph_render_node(p))
     workflow.add_node("graph_review", graph_review_node)
+    # 测试环境档案：预检（结果落 checkpoint）+ 环境确认门禁（可就地改档案 / 重新预检）
+    workflow.add_node("env_check", env_check_node)
+    workflow.add_node("env_review", env_review_node)
     workflow.add_node("code_gen", make_code_gen_node(p))
     workflow.add_node("apply_code", make_apply_code_node())
     workflow.add_node("checklist_route_match", checklist_route_match)
@@ -501,6 +537,8 @@ def build_graph_with_providers(providers: Providers | None = None):
     workflow.add_node("feature_split", feature_split_node)
     workflow.add_node("feature_gate", feature_gate_node)
     workflow.add_node("test_gen", make_test_gen_node(p))
+    # 用例设计之后、执行之前：按测试环境把用例翻译成可执行 pytest 套件（远程则打包交付）
+    workflow.add_node("test_script", make_test_script_node())
     workflow.add_node("test_run", make_test_run_node())
     workflow.add_node("review", review_node)
 
@@ -549,8 +587,15 @@ def build_graph_with_providers(providers: Providers | None = None):
         },
     )
 
-    # 图种类已选定 → 制图
-    workflow.add_edge("graph_type_select", "graph_generate")
+    # 图种类已选定 → 制图；跳过制图（仅需求模式）→ 环境门禁 → 清单路由 + 测试设计
+    workflow.add_conditional_edges(
+        "graph_type_select",
+        _route_after_graph_type_select,
+        {
+            "generate": "graph_generate",
+            "skip_to_design": "env_check",
+        },
+    )
 
     # 制图 → 制图门禁（人工确认图↔需求对齐）→ 推进到检索 / 重试制图 / abort
     workflow.add_conditional_edges(
@@ -563,14 +608,27 @@ def build_graph_with_providers(providers: Providers | None = None):
         },
     )
 
-    # 制图门禁：approve → 按有无项目代码分流（有代码先检索；无代码先清单路由再测试设计）；reject → 重制图
+    # 制图门禁：approve → 环境预检 + 环境确认（两种模式都先过环境，再分流）；reject → 重制图
     workflow.add_conditional_edges(
         "graph_review",
         _route_after_graph_review,
         {
-            "with_code": "code_search",
-            "no_code": "checklist_route_match",  # 仅需求模式：先清单路由，再出端到端测试用例
+            "with_code": "env_check",
+            "no_code": "env_check",  # 仅需求模式：有环境信息才弹门禁，否则静默放行
             "rejected": "graph_generate",
+        },
+    )
+
+    # 环境预检 → 环境确认门禁：改了档案要重新预检 → 回 env_check；
+    # 确认 / 跳过 → 有代码进检索，无代码进清单路由与测试设计
+    workflow.add_edge("env_check", "env_review")
+    workflow.add_conditional_edges(
+        "env_review",
+        route_after_env_review,
+        {
+            "recheck": "env_check",
+            "code": "code_search",
+            "design": "checklist_route_match",
         },
     )
 
@@ -620,16 +678,17 @@ def build_graph_with_providers(providers: Providers | None = None):
     workflow.add_edge("feature_split", "feature_gate")
     workflow.add_edge("feature_gate", "test_gen")
 
-    # 测试设计完成后一律交给 test_run 做真实执行判定
+    # 测试设计完成 → 按环境生成自动化脚本 → 真实执行判定
     workflow.add_conditional_edges(
         "test_gen",
         _route_after_test_gen,
         {
-            "run": "test_run",
+            "run": "test_script",
             "retry": "test_gen",
             "abort": "dead_letter_drain",
         },
     )
+    workflow.add_edge("test_script", "test_run")
 
     # 真实执行：通过→人工验收；失败→code_gen 回修（带失败摘要）；
     #           超限带失败报告→人工验收；未执行（跳过）→人工验收；可重试错→自身；不可重试→abort
@@ -678,6 +737,7 @@ def initial_state() -> dict[str, Any]:
         "graph_type": None,
         "code_changes": [],
         "test_report": None,
+        "test_scripts": None,
         "opencode_sessions": {"search": None, "code_gen": None, "test_gen": None},
         "current_stage": "clarify",
         "session_title": "",
@@ -694,11 +754,17 @@ def initial_state() -> dict[str, Any]:
         "checklist_routed": False,
         "adopted_cases": None,
         "distill_dismissed": False,
+        "skip_graph": False,
         "features": [],
         "feature_questions": [],
         "doc_manifest": None,
         "doc_index_extracted": False,
         "doc_source_paths": [],
+        "env_profile": None,            # 测试环境档案：env_check 首次进入时自动填充
+        "env_preflight": None,
+        "env_confirmed": False,
+        "env_decision": None,
+        "env_errors": [],
         "last_error": None,
         "last_error_code": None,
         "last_error_retryable": False,

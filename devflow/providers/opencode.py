@@ -592,6 +592,7 @@ class OpenCodeTestProvider(TestGenProvider):
         feature: dict[str, Any] | None,
         skill_paths: list[str] | None,
         doc_manifest: dict[str, Any] | None = None,
+        env_guidance: str | None = None,
     ) -> str:
         from ..feature_split import (
             SKILL_ENVELOPE,
@@ -606,6 +607,7 @@ class OpenCodeTestProvider(TestGenProvider):
                 checklists=checklists,
                 skill_paths=skill_paths,
                 doc_manifest=doc_manifest,
+                env_guidance=env_guidance,
             )
         parts = [
             "你是测试架构师。根据给定的目标与上下文设计测试场景组"
@@ -620,6 +622,8 @@ class OpenCodeTestProvider(TestGenProvider):
             parts.append("业务检查清单（逐条核对覆盖）:")
             for cl in checklists:
                 parts.append(f"- [{cl.get('rel_dir', '')}] {str(cl.get('content', ''))[:1500]}")
+        if env_guidance and env_guidance.strip():
+            parts.append(env_guidance.strip())
         parts.append(
             "最终答复只输出一个 JSON（不要代码围栏），结构：\n"
             + json.dumps(
@@ -648,6 +652,7 @@ class OpenCodeTestProvider(TestGenProvider):
         feature: dict[str, Any] | None = None,
         skill_paths: list[str] | None = None,
         doc_manifest: dict[str, Any] | None = None,
+        env_guidance: str | None = None,
     ) -> TestReport:
         if not project_root:
             # 仅需求模式（未提供项目代码）：opencode 没有可操作的项目，委托 LLM
@@ -666,6 +671,7 @@ class OpenCodeTestProvider(TestGenProvider):
                 checklists=checklists,
                 feature=feature,
                 doc_manifest=doc_manifest,
+                env_guidance=env_guidance,
             )
         if shutil.which(self.bin_path) is None and not Path(self.bin_path).exists():
             raise CliNotFoundError(
@@ -688,6 +694,7 @@ class OpenCodeTestProvider(TestGenProvider):
             feature=feature,
             skill_paths=skill_paths,
             doc_manifest=doc_manifest,
+            env_guidance=env_guidance,
         )
         self.last_request = {  # type: ignore[attr-defined]
             "argv": self._build_args(prompt, session_id=session_id, project_root=project_root),

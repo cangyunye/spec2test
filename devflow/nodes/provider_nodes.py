@@ -22,9 +22,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..errors import DevFlowError, wrap_exception
+from ..notices import make_notice
 from ..providers import Providers, get_providers
 from ..resilience import DeadLetter, push_dead_letter
 from ..state import GlobalState
+from ..testenv import render_env_guidance
 
 logger = logging.getLogger(__name__)
 
@@ -278,11 +280,16 @@ def make_code_gen_node(providers: Providers | None = None):
         # 门禁 reject 的意见（review_feedback）与上轮测试失败摘要（test_failure）拼进
         # instruction 针对性修正
         first_node = modified_nodes[0]
+        # 测试环境档案：编码口径（GBK 文件不能另存为 UTF-8）、禁止事项、变更范围——
+        # 改代码之前就得知道，改完再发现已经错乱
         instruction = _build_code_instruction(
             req,
             first_node,
             feedback=state.get("review_feedback"),
             test_failure=state.get("test_failure"),
+            env_guidance=render_env_guidance(
+                state.get("env_profile"), preflight=state.get("env_preflight")
+            ),
         )
 
         try:
@@ -354,11 +361,20 @@ def make_code_gen_node(providers: Providers | None = None):
                 extra_snapshot={"target_node_id": first_node.get("node_id")},
             )
 
-        base = {
+        base: dict[str, Any] = {
             "code_changes": code_changes,
             "opencode_sessions": {**sessions, "code_gen": result["session_id"]},
             "test_failure": None,  # 已消费（拼进 instruction），避免残留到下一轮
         }
+        guard_notes = result.get("encoding_guard") or []
+        if guard_notes:
+            # 编码守卫动作（修复 / 还原了哪些文件）：走通知渠道，不进对话流
+            base["notices"] = [
+                n for n in (state.get("notices") or []) if isinstance(n, dict)
+            ][-49:] + [
+                make_notice("warn", f"编码守卫：{n.get('path')}（{n.get('kind')}）{n.get('detail')}")
+                for n in guard_notes if isinstance(n, dict)
+            ]
         if lint_err is not None:
             base.update(lint_err)
         else:
@@ -453,6 +469,11 @@ def make_test_gen_node(providers: Providers | None = None):
         feature_questions = [
             q for q in (state.get("feature_questions") or []) if isinstance(q, dict)
         ]
+        # 测试环境档案 → 指导文本：用例可不可执行取决于它（没有环境信息时为空串，不占 prompt）
+        env_guidance = render_env_guidance(
+            state.get("env_profile"), preflight=state.get("env_preflight"),
+            has_code=not requirement_only,
+        )
 
         if features:
             map_reduce = await _run_feature_map_reduce(
@@ -467,6 +488,7 @@ def make_test_gen_node(providers: Providers | None = None):
                 features=features,
                 feature_questions=feature_questions,
                 doc_manifest=state.get("doc_manifest"),
+                env_guidance=env_guidance,
             )
             if map_reduce is not None:
                 report, extra_retries, failed_notes = map_reduce
@@ -498,6 +520,7 @@ def make_test_gen_node(providers: Providers | None = None):
                 feedback=state.get("review_feedback"),
                 checklists=checklists,
                 doc_manifest=state.get("doc_manifest"),
+                env_guidance=env_guidance,
             )
         except DevFlowError as e:
             return _apply_error_out(
@@ -558,8 +581,11 @@ async def _run_feature_map_reduce(
     features: list[dict[str, Any]],
     feature_questions: list[dict[str, Any]],
     doc_manifest: dict[str, Any] | None = None,
+    env_guidance: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, int], list[str]] | None:
     """feature 拆分模式的主流程。
+
+    env_guidance（测试环境档案指导文本）随每个功能点的派发一并下发。
 
     返回 (合并报告, 追加重试计数 {"test_gen:<fid>": n}, 失败缺口备注)；
     全部 feature 失败时返回 None（调用方回退单次整单）。
@@ -645,6 +671,7 @@ async def _run_feature_map_reduce(
                     feature=feature,
                     skill_paths=skill_paths or None,
                     doc_manifest=doc_manifest,
+                    env_guidance=env_guidance,
                 )
 
             # provider 异常重试 1 次，仍失败记 gap（不拖垮整单）
@@ -782,8 +809,9 @@ def _build_code_instruction(
     *,
     feedback: str | None = None,
     test_failure: str | None = None,
+    env_guidance: str | None = None,
 ) -> str:
-    """把需求 + 逻辑图节点（+ 评审意见 / 上轮测试失败摘要）拼成给 Provider 的 instruction。"""
+    """把需求 + 逻辑图节点（+ 评审意见 / 上轮测试失败摘要 + 测试环境档案）拼成 instruction。"""
     label = node.get("label", "未知节点")
     io = req.get("io_constraints") or {}
     lines = [
@@ -799,6 +827,9 @@ def _build_code_instruction(
         lines.append(f"上轮测试执行未通过（必须针对性修复）：\n{test_failure.strip()}")
     if feedback and feedback.strip():
         lines.append(f"上轮验收意见（必须针对性修正）：{feedback.strip()}")
+    if env_guidance and env_guidance.strip():
+        lines.append("测试环境档案（改代码必须遵守：编码口径 / 禁止事项 / 变更范围）：")
+        lines.append(env_guidance.strip())
     return "\n".join(lines)
 
 
