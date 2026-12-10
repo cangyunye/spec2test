@@ -371,10 +371,10 @@ def missing_install_items(reports: list[dict[str, Any]]) -> list[InstallItem]:
     if not oc.get("ok", False):
         items.append(InstallItem(
             key="opencode", name="OpenCode（代码检索/生成/测试后端）",
-            missing="OpenCode Server 未响应（检查 OPENCODE_BASE_URL）",
+            missing="OpenCode 未安装或 ACP 握手失败（opencode --version / opencode auth）",
             releases_url=f"https://github.com/{OPENCODE_REPO}/releases",
             install_hint="curl -fsSL https://opencode.ai/install.sh | bash"
-                         "  # 或 brew install sst/tap/opencode；装后 opencode serve 启动",
+                         "  # 或 brew install sst/tap/opencode；装后 opencode auth login",
             auto=False, repo=OPENCODE_REPO,
         ))
     pi = by.get("pi", {})
@@ -459,9 +459,9 @@ def env_updates_from_probes(
 
     updates: list[dict[str, str]] = []
     if opencode_ok:
-        add(updates, "CODE_EDIT_PROVIDER", "opencode", "OpenCode Server 已可用")
-        add(updates, "TEST_GEN_PROVIDER", "opencode", "OpenCode Server 已可用")
-        add(updates, "CODE_SEARCH_PROVIDER", "opencode", "OpenCode Server 已可用")
+        add(updates, "CODE_EDIT_PROVIDER", "agent", "OpenCode ACP 会话已可用")
+        add(updates, "TEST_GEN_PROVIDER", "agent", "OpenCode ACP 会话已可用")
+        add(updates, "CODE_SEARCH_PROVIDER", "agent", "OpenCode ACP 会话已可用")
     elif pi_ok:
         # pi 与 OpenCode 二选一：OpenCode 没配好才建议 pi（避免两套更新打架）。
         # 检索一格不建议 pi——无代码索引，agent 翻文件式检索又慢又不稳

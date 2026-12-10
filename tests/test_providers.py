@@ -18,6 +18,9 @@ from pathlib import Path
 import pytest
 
 from devflow.providers import (
+    AgentHubEditProvider,
+    AgentHubSearchProvider,
+    AgentHubTestProvider,
     ArchifyProvider,
     CodeGraphProvider,
     LlmTestGenProvider,
@@ -25,8 +28,6 @@ from devflow.providers import (
     MockCodeGraphRender,
     MockCodeSearch,
     MockTestGen,
-    OpenCodeEditProvider,
-    OpenCodeSearchProvider,
     OpenCodeTestProvider,
     build_code_search,
     build_graph_render,
@@ -52,8 +53,8 @@ def test_factory_rejects_bad_names():
         build_test_gen("bogus")
 
 
-def test_get_providers_defaults_are_mock_based(monkeypatch):
-    # .env 里没设时走默认值：mock/mermaid/mock/mock
+def test_get_providers_defaults_are_agent_sessions(monkeypatch):
+    # .env 里没设时默认走 agent 会话（ACP），渲染仍用 mermaid
     for key in [
         "CODE_SEARCH_PROVIDER",
         "CODE_GRAPH_RENDER_PROVIDER",
@@ -62,11 +63,10 @@ def test_get_providers_defaults_are_mock_based(monkeypatch):
     ]:
         monkeypatch.delenv(key, raising=False)
     p = get_providers()
-    assert isinstance(p.code_search, MockCodeSearch)
+    assert isinstance(p.code_search, AgentHubSearchProvider)
     assert isinstance(p.graph_render, MockCodeGraphRender)
-    assert isinstance(p.code_edit, MockCodeEdit)
-    # test_gen 默认 llm（纯 LLM 工作，无 Key 时内部自带 Mock 演示兜底）
-    assert isinstance(p.test_gen, LlmTestGenProvider)
+    assert isinstance(p.code_edit, AgentHubEditProvider)
+    assert isinstance(p.test_gen, AgentHubTestProvider)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -355,103 +355,6 @@ async def test_archify_force_mermaid_fallback():
     assert out["format"] == "mermaid"
     assert "mermaid-fallback" not in out["render_backend"]  # force 路径直接 +mermaid
     assert out["mermaid_text"] == "graph TD\\n  A-->B"
-
-
-# ═══════════════════════════════════════════════════════════════════
-# OpenCode Provider：断言 HTTP body 严格符合 SPEC 2.4 契约
-# ═══════════════════════════════════════════════════════════════════
-@pytest.fixture
-def stub_post(monkeypatch):
-    """替换 _post，记录 last 调用并返回 canned response。"""
-
-    state = {"last": None, "response": {}}
-
-    async def fake(base_url, token, path, payload, timeout_sec=120):
-        state["last"] = {"base_url": base_url, "token": token, "path": path, "payload": payload}
-        return state["response"]
-
-    monkeypatch.setattr("devflow.providers.opencode._post", fake)
-    return state
-
-
-@pytest.mark.asyncio
-async def test_opencode_search_body_spec241(stub_post):
-    stub_post["response"] = {
-        "session_id": "sess-1",
-        "total": 1,
-        "results": [
-            {
-                "file_path": "a.py",
-                "symbol_name": "A",
-                "line_start": 1,
-                "line_end": 2,
-                "code_snippet": "x=1",
-                "relevance_score": 0.9,
-                "callers": ["b.py:caller"],
-                "callees": ["c.py:callee"],
-            }
-        ],
-    }
-    p = OpenCodeSearchProvider(base_url="http://oc", api_token="tk")
-    out = await p.search(
-        "/tmp/prj",
-        "jwt login",
-        query_type="call_chain",
-        target_symbols=["Auth.login"],
-        scope_files=["src/auth/*"],
-        max_results=7,
-        session_id="old-sess",
-    )
-    last = stub_post["last"]
-    assert last["path"] == "/api/v1/code/search"
-    assert last["token"] == "tk"
-    body = last["payload"]
-    assert body["project_root"] == "/tmp/prj"
-    assert body["session_id"] == "old-sess"
-    assert body["query"]["type"] == "call_chain"
-    assert body["query"]["text"] == "jwt login"
-    assert body["query"]["target_symbols"] == ["Auth.login"]
-    assert body["query"]["scope_files"] == ["src/auth/*"]
-    assert body["max_results"] == 7
-    assert body["include_context"] is True
-    assert body["request_id"].startswith("devflow-")
-    # 返回值能正确解码
-    assert out["session_id"] == "sess-1" and out["results"][0]["symbol_name"] == "A"
-
-
-@pytest.mark.asyncio
-async def test_opencode_edit_body_spec242(stub_post):
-    stub_post["response"] = {
-        "session_id": "sess-code-1",
-        "changes": [
-            {
-                "file_path": "src/a.py",
-                "action": "update",
-                "diff_unified": "--- a/src/a.py",
-                "content_after": "# done",
-            }
-        ],
-        "lint": {"passed": False, "issues": [{"file_path": "src/a.py", "line": 3, "level": "error", "message": "bad", "linter": "flake8"}]},
-    }
-    p = OpenCodeEditProvider(base_url="http://oc", api_token="")
-    out = await p.generate(
-        "/tmp/prj",
-        "add 2fa",
-        logic_graph_node_id="n-login-new",
-        related_files=[{"file_path": "src/auth.py"}],
-        acceptance=["AC1"],
-        run_lint=True,
-    )
-    last = stub_post["last"]
-    assert last["path"] == "/api/v1/code/generate"
-    body = last["payload"]
-    assert body["instruction"] == "add 2fa"
-    assert body["context"]["logic_graph_node_id"] == "n-login-new"
-    assert body["context"]["acceptance_criteria"] == ["AC1"]
-    assert body["run_lint"] is True and body["max_retry_fix"] == 1
-    # 返回值解码
-    assert out["lint_passed"] is False
-    assert out["lint"][0]["level"] == "error"
 
 
 def test_opencode_run_args_cli_contract(monkeypatch):

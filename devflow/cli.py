@@ -267,8 +267,11 @@ def cmd_check_providers(
     project_root: str = typer.Option(".", "--project-root", "-p", help="检查哪个项目的 CodeGraph 索引"),
 ) -> None:
     """后端自检：探测 codegraph / archify / opencode 可用性（不发起真实调用）。"""
+    from .config import legacy_env_warnings
     from .providers.check import check_providers_all
 
+    for warn in legacy_env_warnings():
+        console.print(f"[yellow]![/] {warn}")
     reports = check_providers_all(project_root)
 
     table = Table(title=f"CodeProvider 后端自检（project_root={project_root}）")

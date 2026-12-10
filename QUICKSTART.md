@@ -129,31 +129,33 @@ TEST_GEN_PROVIDER=pi
 测试生成 `opencode | pi | llm | mock`，制图渲染 `archify | mermaid | mock`。
 未配置后端时全流程仍可跑通（Mock 降级 + LLM 直连）。
 
-### 执行后端与模型选择：serve / opencode 命令行 / pi 命令行
+### 执行后端与模型选择：Agent 会话（ACP）
 
-**决定权在 `.env` 的三个 `*_PROVIDER` 变量**。注意 `opencode` 这个值在不同能力下走的
-具体通道不同：
+**决定权在 `.env` 的 `DEVFLOW_AGENT` + 三个 `*_PROVIDER` 变量**。检索、改码、测试设计
+都在**同一条 Agent 会话**里追加轮次（一条流程线程一条会话），上下文跨阶段连续：
 
 | `.env` 变量 | 值 → 实际通道 | 说明 |
 |---|---|---|
-| `CODE_SEARCH_PROVIDER` | `opencode` → **serve HTTP**（`POST {OPENCODE_BASE_URL}/api/v1/code/search`） | 该端点是 DevFlow 自造协议，官方 `opencode serve` **没有**（请求会落回其网页前端）；有此端点的部署才可用 |
-| `CODE_EDIT_PROVIDER` | `opencode` → **serve HTTP**（`/api/v1/code/generate`） | 同上 |
-| `TEST_GEN_PROVIDER` | `opencode` → **opencode 命令行**（`opencode run --format json [-m $OPENCODE_MODEL] --agent $OPENCODE_AGENT`，不经 serve） | 官方无头入口，开箱可用 |
-| 以上任意 | `pi` → pi CLI 子进程（`pi --provider $PI_PROVIDER --model $PI_MODEL --no-session --print <任务>`） | 模型每次显式指定 |
+| `CODE_SEARCH_PROVIDER` | `agent`（默认）→ **ACP 会话** | 会话内做代码检索，返回结构化命中 |
+| `CODE_EDIT_PROVIDER` | `agent`（默认）→ **ACP 会话** | Agent 就地改文件，变更清单 + git diff 进 `apply_code` 门禁 |
+| `TEST_GEN_PROVIDER` | `agent`（默认）→ **ACP 会话** | 复用同一会话，测试设计 prompt 契约不变 |
+| 任意 | `codegraph` / `pi` / `llm` / `mock` | 仍可单独替换某一能力 |
 
-**供应商与模型是谁说了算**：DevFlow 调 pi / opencode CLI 时都**显式传参**
-（`PI_PROVIDER` / `PI_MODEL` / `OPENCODE_MODEL`），会硬性覆盖你在 agent 交互界面里配置的
-默认供应商/模型——界面配置只影响你手动裸跑 `pi` / `opencode` 时的默认值。两个防呆点：
+`DEVFLOW_AGENT=opencode|pi` 选执行体，`AGENT_MODEL` 选模型（Web 顶栏「Agent」面板可搜可刷新）。
+**没有 serve HTTP 通道了**：旧 `OPENCODE_BASE_URL` / `OPENCODE_API_TOKEN` 会被忽略，
+鉴权由 Agent 本体管理（`opencode auth login`，Pi 直接运行 `pi` 登录）。
 
-- `.env` 里 `PI_PROVIDER` / `PI_MODEL` **必配**：pi 内置默认 provider 是 google，不传参
-  会落到它而非你配置的任何 opencode 模型；
-- `OPENCODE_MODEL` 留空 = 不传 `-m`，此时 opencode run 用其全局默认配置的模型。
+**权限四态**（`DEVFLOW_AGENT_PERMISSION_MODE`）：`plan` 只读 / `scope` 只写需求产出目录
+（`AGENT_OUTPUT_DIR/<序号>-<名称>/`）/ `build` 项目读写（默认）/ `auto` 全自动（须显式选，
+结果标「未获人工确认」）。权限请求与 Agent 提问会推到 Web/CLI；超时按拒绝/取消收尾，
+不会静默放行。注意：**Agent 默认可能不请求权限**（OpenCode 默认 build 直接写盘），
+要逐次确认需设 `AGENT_CONFIRM_WRITES=1` 或 Agent 本体 `permission.*=ask`。
 
 **判断/自查当前实际走的谁**：
 
 ```bash
 grep -E "^(CODE_|TEST_GEN|PI_|OPENCODE_)" .env   # 跑之前：直接看路由与模型配置
-python3 -m devflow.cli check-providers            # 跑之前：探测各后端存活（opencode 一行探的是 serve）
+python3 -m devflow.cli check-providers            # 跑之前：探测各后端（opencode 一行做 ACP 握手 + 临时会话）
 # 手动复现 DevFlow 的调用并让 agent 回显实际模型：
 pi --provider opencode-go --model "opencode-go/deepseek-v4-flash" \
    --no-session --no-tools --mode json --print "hi"        # 看 message.provider / message.model

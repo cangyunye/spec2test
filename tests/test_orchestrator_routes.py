@@ -637,4 +637,4 @@ class TestInitialState:
         assert s["logic_graph"] is None
         assert s["code_changes"] == []
         assert s["test_report"] is None
-        assert "opencode_sessions" in s
+        assert "agent_session" in s

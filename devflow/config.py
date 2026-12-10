@@ -255,11 +255,29 @@ class Settings:
             os.getenv("CHECKPOINT_SQLITE_PATH", "./data/checkpoints.db")
         )
 
-        # ── OpenCode（可选增强后端；默认主路径为 LLM 直连，不配置即自动 Mock）──
-        self.OPENCODE_BASE_URL: str = os.getenv("OPENCODE_BASE_URL", "http://localhost:8080")
-        self.OPENCODE_API_TOKEN: str = os.getenv("OPENCODE_API_TOKEN", "")
+        # ── Agent 会话（agent_hub：ACP 优先，一条线程一条会话）──
+        # DEVFLOW_AGENT: opencode | pi（其余为占位，探测可用但不可用）
+        self.AGENT_NAME: str = os.getenv("DEVFLOW_AGENT", "opencode")
+        # 会话级权限模式：plan | scope | build | auto；默认 build（不静默全自动）
+        self.AGENT_PERMISSION_MODE: str = os.getenv("DEVFLOW_AGENT_PERMISSION_MODE", "build")
+        # 模型（空 = 沿用 Agent 本体默认；opencode 用 provider/model 形式）
+        # 注意：不继承已删除的 OPENCODE_MODEL（旧 run 通道变量），避免残留值把会话建挂
+        self.AGENT_MODEL: str = os.getenv("AGENT_MODEL", "")
+        # 需求输出目录根：<root>/<序号>-<需求名>/，scope 模式唯一可写根
+        self.AGENT_OUTPUT_DIR: str = os.getenv("AGENT_OUTPUT_DIR", "output")
+        # 轮次超时（秒）：Agent 自主读码/改码/跑测试，给足
+        self.AGENT_TURN_TIMEOUT_SEC: int = int(os.getenv("AGENT_TURN_TIMEOUT_SEC", "900"))
+        # 交互（权限/提问）等待答复超时（秒）：超时按拒绝/取消，不静默放行
+        self.AGENT_INTERACTION_TIMEOUT_SEC: int = int(
+            os.getenv("AGENT_INTERACTION_TIMEOUT_SEC", "120")
+        )
+        # build 模式下写入/执行是否逐次弹确认（默认关闭：等价 Agent 本体默认，避免刷屏）
+        self.AGENT_CONFIRM_WRITES: bool = os.getenv(
+            "AGENT_CONFIRM_WRITES", "0"
+        ).strip().lower() not in ("0", "false", "no", "off")
 
-        # ── OpenCode CLI（opencode run 子进程，测试设计技能执行器）──
+        # ── OpenCode（只走 ACP；HTTP 服务与 token 已移除，鉴权由 opencode 本体管理）──
+        # 旧配置 OPENCODE_BASE_URL / OPENCODE_API_TOKEN 会被忽略（迁移提示见 README）
         self.OPENCODE_BIN: str = os.getenv("OPENCODE_BIN", "opencode")
         # 技能派发使用的 agent 名（需在目标项目 opencode 配置里存在）
         self.OPENCODE_AGENT: str = os.getenv("OPENCODE_AGENT", "test-designer")
@@ -375,6 +393,17 @@ class Settings:
 
 
 settings = Settings()
+
+
+def legacy_env_warnings() -> list[str]:
+    """已删除配置项的迁移提示（HTTP 通道移除）。"""
+    gone = [k for k in ("OPENCODE_BASE_URL", "OPENCODE_API_TOKEN") if os.getenv(k)]
+    if not gone:
+        return []
+    return [
+        f"{' / '.join(gone)} 已不再使用：OpenCode 只走 ACP 会话，鉴权由 opencode 本体管理"
+        "（opencode auth login）。可直接从 .env 删掉这两项。"
+    ]
 
 # 确保 SQLite 目录存在
 settings.CHECKPOINT_SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)

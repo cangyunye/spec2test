@@ -79,7 +79,7 @@ async def test_code_search_node_writes_code_context():
     node = make_code_search_node(_mock_providers())
     state = {
         "requirement": _sample_requirement(),
-        "opencode_sessions": {"search": None, "code_gen": None, "test_gen": None},
+        "agent_session": {},
     }
     out = await node.async_version(state)  # type: ignore[arg-type]
     assert "code_context" in out
@@ -87,7 +87,7 @@ async def test_code_search_node_writes_code_context():
     first = out["code_context"][0]
     assert "file_path" in first and "code_snippet" in first
     # session_id 被写回
-    assert out["opencode_sessions"]["search"] is not None
+    assert out["agent_session"]["session_id"] is not None
     assert out["current_stage"] == "graph"
     assert out["last_error"] is None
 
@@ -95,7 +95,7 @@ async def test_code_search_node_writes_code_context():
 @pytest.mark.asyncio
 async def test_code_search_node_empty_project_root():
     node = make_code_search_node(_mock_providers())
-    state = {"requirement": {}, "opencode_sessions": {}}
+    state = {"requirement": {}, "agent_session": {}}
     out = await node.async_version(state)  # type: ignore[arg-type]
     assert "project_root" in (out["last_error"] or "")
     assert out["current_stage"] == "search"
@@ -134,14 +134,14 @@ async def test_code_gen_node_produces_changes():
         "code_context": [
             {"file_path": "src/auth/svc.py", "symbol_name": "AuthService.login"},
         ],
-        "opencode_sessions": {"search": None, "code_gen": None, "test_gen": None},
+        "agent_session": {},
     }
     out = await node.async_version(state)  # type: ignore[arg-type]
     assert len(out["code_changes"]) >= 1
     ch = out["code_changes"][0]
     assert ch["file_path"] and ch["diff"]
     assert "lint_passed" in ch
-    assert out["opencode_sessions"]["code_gen"] is not None
+    assert out["agent_session"]["session_id"] is not None
     # mock 默认不触发 lint warning → lint_passed=True → 进入 test
     assert out["current_stage"] == "test"
 
@@ -167,7 +167,7 @@ async def test_test_gen_node_writes_report():
         "requirement": _sample_requirement(),
         "logic_graph": _sample_logic_graph(),
         "code_changes": [{"file_path": "src/auth/svc.py", "action": "update", "diff": "..."}],
-        "opencode_sessions": {"search": None, "code_gen": None, "test_gen": None},
+        "agent_session": {},
     }
     out = await node.async_version(state)  # type: ignore[arg-type]
     assert out["test_report"] is not None
@@ -201,7 +201,7 @@ async def test_test_gen_node_requirement_only_needs_no_changes():
         },
         "logic_graph": {},
         "code_changes": [],
-        "opencode_sessions": {},
+        "agent_session": {},
     }
     out = await node.async_version(state)  # type: ignore[arg-type]
     assert out.get("last_error_code") is None
@@ -247,9 +247,9 @@ async def test_factory_isolation():
     n2 = make_code_search_node(p2)
     state = {
         "requirement": _sample_requirement(),
-        "opencode_sessions": {"search": None},
+        "agent_session": {},
     }
     o1 = await n1.async_version(state)  # type: ignore[arg-type]
     o2 = await n2.async_version(state)  # type: ignore[arg-type]
     # 两轮调用拿到不同 session_id（各自独立 Mock 实例）
-    assert o1["opencode_sessions"]["search"] != o2["opencode_sessions"]["search"]
+    assert o1["agent_session"]["session_id"] != o2["agent_session"]["session_id"]

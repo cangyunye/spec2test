@@ -71,13 +71,13 @@ class TestProbeArchify:
 
 class TestProbeOpencode:
     @pytest.mark.asyncio
-    async def test_unconfigured_reports_not_ok(self, monkeypatch):
-        monkeypatch.setattr(
-            "devflow.providers.check.settings.OPENCODE_BASE_URL", ""
-        )
+    async def test_missing_binary_reports_not_ok(self, monkeypatch):
+        monkeypatch.setattr("agent_hub.adapters.acp.shutil.which", lambda x: None)
+        monkeypatch.setattr("agent_hub.adapters.acp.Path.exists", lambda self: False)
         r = await probe_opencode()
         assert r["ok"] is False
-        assert "未配置" in r["detail"] or "not configured" in r["detail"].lower()
+        assert r["name"] == "opencode"
+        assert "未安装" in r["detail"] or "not found" in r["detail"].lower()
 
 
 class TestCheckProvidersAll:

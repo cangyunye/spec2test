@@ -12,6 +12,7 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
+from .agenthub import AgentHubEditProvider, AgentHubSearchProvider, AgentHubTestProvider
 from .archify import ArchifyProvider
 from .base import (
     CodeEditProvider,
@@ -22,11 +23,7 @@ from .base import (
 from .codegraph import CodeGraphProvider
 from .llm_testgen import LlmTestGenProvider
 from .mock import MockCodeEdit, MockCodeGraphRender, MockCodeSearch, MockTestGen
-from .opencode import (
-    OpenCodeEditProvider,
-    OpenCodeSearchProvider,
-    OpenCodeTestProvider,
-)
+from .opencode import OpenCodeTestProvider
 from .pi import PiEditProvider, PiSearchProvider, PiTestProvider
 
 
@@ -47,8 +44,8 @@ def build_code_search(name: str, **_: Any) -> CodeSearchProvider:
     if name in ("codegraph", "code_graph"):
         # CodeGraph 失败时自动 fallback 到 mock，保证 CI 离线能跑
         return CodeGraphProvider(fallback=MockCodeSearch())
-    if name == "opencode":
-        return OpenCodeSearchProvider()
+    if name in ("agent", "acp", "opencode"):
+        return AgentHubSearchProvider()
     if name == "pi":
         # pi 无代码索引，agent 翻文件式检索（慢）；优先 codegraph
         return PiSearchProvider()
@@ -68,8 +65,8 @@ def build_graph_render(name: str, **_: Any) -> CodeGraphRenderProvider:
 
 
 def build_code_edit(name: str, **_: Any) -> CodeEditProvider:
-    if name == "opencode":
-        return OpenCodeEditProvider()
+    if name in ("agent", "acp", "opencode"):
+        return AgentHubEditProvider()
     if name == "pi":
         return PiEditProvider()
     if name == "mock":
@@ -78,8 +75,8 @@ def build_code_edit(name: str, **_: Any) -> CodeEditProvider:
 
 
 def build_test_gen(name: str, **_: Any) -> TestGenProvider:
-    if name == "opencode":
-        return OpenCodeTestProvider()
+    if name in ("agent", "acp", "opencode"):
+        return AgentHubTestProvider()
     if name == "llm":
         from .llm_testgen import LlmTestGenProvider
 
@@ -107,10 +104,10 @@ def get_providers(
     未配置 Key 时 LlmTestGenProvider 内部经 invoke_json 自动降级 Mock 演示模板，
     离线/无 Key 场景不需要专门的 mock 配置。
     """
-    cs = code_search or os.getenv("CODE_SEARCH_PROVIDER", "mock")
+    cs = code_search or os.getenv("CODE_SEARCH_PROVIDER", "agent")
     gr = graph_render or os.getenv("CODE_GRAPH_RENDER_PROVIDER", "mermaid")
-    ce = code_edit or os.getenv("CODE_EDIT_PROVIDER", "mock")
-    tg = test_gen or os.getenv("TEST_GEN_PROVIDER", "llm")
+    ce = code_edit or os.getenv("CODE_EDIT_PROVIDER", "agent")
+    tg = test_gen or os.getenv("TEST_GEN_PROVIDER", "agent")
     return Providers(
         code_search=build_code_search(cs),
         graph_render=build_graph_render(gr),
@@ -137,8 +134,9 @@ __all__ = [
     "MockCodeGraphRender",
     "MockCodeEdit",
     "MockTestGen",
-    "OpenCodeSearchProvider",
-    "OpenCodeEditProvider",
+    "AgentHubSearchProvider",
+    "AgentHubEditProvider",
+    "AgentHubTestProvider",
     "OpenCodeTestProvider",
     "PiSearchProvider",
     "PiEditProvider",

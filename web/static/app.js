@@ -4782,3 +4782,234 @@ function boot() {
 }
 
 boot();
+
+/* ═══════════════════════════════════════════════════════════════
+   Agent 会话：选择 Agent / 模式 / 模型；轮内权限请求与提问
+   ═══════════════════════════════════════════════════════════════ */
+
+const AGENT_UI = {
+  info: null,          // GET /api/agents 的最近结果
+  models: [],          // 当前 Agent 的模型列表
+  modelFilter: "",
+  busy: false,
+  ixKey: "",           // 已渲染交互的指纹（避免重复画卡）
+};
+
+const MODE_LABEL = {
+  plan: "Plan 只读",
+  scope: "Scope 产出目录",
+  build: "Build 项目读写",
+  auto: "Auto 全自动",
+};
+
+/* 顶栏面板：先画原有 LLM 提供商，再插入 Agent 段 */
+const _healthPopBase = renderHealthPop;
+renderHealthPop = async function renderHealthPopWithAgent() {
+  await _healthPopBase();
+  const pop = $("healthPop");
+  const sec = h("div", "agent-sec");
+  sec.appendChild(h("h4", null, "Agent 执行体 · 会话权限"));
+  const box = h("div", "sec", "加载中…");
+  sec.appendChild(box);
+  pop.appendChild(sec);
+  try {
+    await renderAgentSection(box);
+  } catch (err) {
+    box.textContent = "读取失败: " + err.message;
+  }
+};
+
+async function renderAgentSection(box) {
+  const r = await api("/api/agents");
+  AGENT_UI.info = r;
+  box.innerHTML = "";
+  (r.agents || []).forEach((a) => {
+    const row = h("div", "prov-row" + (a.name === r.active.name ? " active" : "") + (a.ok ? "" : " disabled"));
+    const head = h("div", "prov-head");
+    head.appendChild(h("b", null, a.title || a.name));
+    head.appendChild(h("span", "mono prov-model", a.version || ""));
+    head.appendChild(h("span", "prov-badge" + (a.ok ? "" : " bad"), a.ok ? "可用" : "不可用"));
+    row.appendChild(head);
+    if (!a.ok) row.appendChild(h("div", "agent-note", (a.notes || []).join("；")));
+    const enf = a.enforcement || {};
+    if (Object.keys(enf).length) {
+      row.appendChild(h("div", "agent-note",
+        "权限强制：" + Object.entries(enf).map(([m, lvl]) => `${m}=${lvl}`).join(" · ")));
+    }
+    const ops = h("div", "prov-ops");
+    if (a.name !== r.active.name) {
+      const use = h("button", "prov-btn", "使用此 Agent");
+      use.onclick = async () => {
+        try {
+          await api("/api/agents/active", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: a.name }),
+          });
+          toast("已切换 Agent", `${a.name}：新会话生效；进行中的会话保持原 Agent（切走后下次对话交接）`);
+          await renderAgentSection(box);
+        } catch (err) { toast("切换失败", err.message, "err"); }
+      };
+      ops.appendChild(use);
+    }
+    row.appendChild(ops);
+    box.appendChild(row);
+  });
+
+  const modeRow = h("div", "agent-mode");
+  ["plan", "scope", "build", "auto"].forEach((m) => {
+    const b = h("button", "prov-btn" + (m === r.permission_mode ? " on" : ""), MODE_LABEL[m] || m);
+    b.onclick = async () => {
+      try {
+        await api("/api/agents/mode", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: m }),
+        });
+        toast("已设权限模式", `${MODE_LABEL[m]}：对新建会话生效；进行中的会话继续用原模式`);
+        await renderAgentSection(box);
+      } catch (err) { toast("设置失败", err.message, "err"); }
+    };
+    modeRow.appendChild(b);
+  });
+  box.appendChild(modeRow);
+  box.appendChild(h("div", "agent-note",
+    "当前模式：" + (MODE_LABEL[r.permission_mode] || r.permission_mode) +
+    "（新建会话生效）· plan=只读 · scope=只写产出目录 · build=项目读写 · auto=全自动" +
+    "（需显式选择，不产生确认请求）"));
+
+  const active = (r.agents || []).find((a) => a.name === r.active.name);
+  if (active && active.ok) {
+    const search = h("input", "agent-model-search");
+    search.placeholder = "搜索模型…（回车无副作用，点选生效）";
+    search.value = AGENT_UI.modelFilter;
+    const list = h("div", "agent-model-list");
+    const draw = () => {
+      const q = AGENT_UI.modelFilter.trim().toLowerCase();
+      list.innerHTML = "";
+      const items = AGENT_UI.models.filter((m) =>
+        !q || m.id.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q));
+      if (!items.length) list.appendChild(h("div", "agent-note", "无匹配模型"));
+      items.slice(0, 80).forEach((m) => {
+        const b = h("button", "agent-model" + (m.id === r.active.model ? " on" : ""), m.name || m.id);
+        b.title = m.id;
+        b.onclick = async () => {
+          try {
+            await api("/api/agents/active", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ model: m.id }),
+            });
+            toast("已选模型", `${m.id}：新会话生效`);
+            await renderAgentSection(box);
+          } catch (err) { toast("选择失败", err.message, "err"); }
+        };
+        list.appendChild(b);
+      });
+    };
+    search.addEventListener("input", () => { AGENT_UI.modelFilter = search.value; draw(); });
+    box.appendChild(search);
+
+    const ops = h("div", "prov-ops");
+    const refresh = h("button", "prov-btn", "刷新模型");
+    refresh.onclick = async () => {
+      refresh.disabled = true; refresh.textContent = "刷新中…";
+      try { await loadAgentModels(active.name, true); draw(); refresh.textContent = `已刷新 ${AGENT_UI.models.length} 个`; }
+      catch (err) { refresh.textContent = "刷新失败"; toast("刷新失败", err.message, "err"); }
+      refresh.disabled = false;
+    };
+    ops.appendChild(refresh);
+    box.appendChild(ops);
+
+    if (!AGENT_UI.models.length) await loadAgentModels(active.name, false);
+    draw();
+    box.appendChild(list);
+  }
+}
+
+async function loadAgentModels(name, refresh) {
+  const r = await api(`/api/agents/${encodeURIComponent(name)}/models?refresh=${refresh ? 1 : 0}`);
+  AGENT_UI.models = r.models || [];
+  return AGENT_UI.models;
+}
+
+/* ── 轮内交互：权限请求 / Agent 提问 ─────────────────── */
+
+let ixCardEl = null;
+
+async function pollInteractions() {
+  if (!S.tid) return;
+  if (!S.running) { closeIxCard(); AGENT_UI.ixKey = ""; return; }
+  let r;
+  try { r = await api(`/api/sessions/${S.tid}/interactions`); }
+  catch { closeIxCard(); return; }
+  const items = r.interactions || [];
+  const key = items.map((i) => i.id).join(",");
+  if (!items.length) { if (AGENT_UI.ixKey) { AGENT_UI.ixKey = ""; closeIxCard(); } return; }
+  if (key === AGENT_UI.ixKey) return;   // 同一条不重画，避免输入框被清空
+  AGENT_UI.ixKey = key;
+  renderIxCard(items[0]);
+}
+
+function closeIxCard() {
+  if (ixCardEl) { ixCardEl.remove(); ixCardEl = null; }
+}
+
+function renderIxCard(item) {
+  closeIxCard();
+  const card = h("div", "ix-card");
+  card.appendChild(h("div", "ix-head",
+    item.kind === "permission" ? "AGENT 请求权限" : "AGENT 提问"));
+  card.appendChild(h("div", "ix-q", item.question || "（无描述）"));
+  const call = item.tool_call || {};
+  if (call.tool || call.path) {
+    card.appendChild(h("div", "ix-path", [call.tool, call.path].filter(Boolean).join(" · ")));
+  }
+
+  const opts = h("div", "ix-opts");
+  const LABELS = {
+    allow_once: "允许一次", allow_always: "本会话始终允许",
+    reject_once: "拒绝", reject_always: "始终拒绝",
+  };
+  const defaultOpts = item.kind === "permission"
+    ? ["allow_once", "reject_once"]
+    : (item.options || []);
+
+  const send = async (value) => {
+    try {
+      await api(`/api/sessions/${S.tid}/interactions/${item.id}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ value }),
+      });
+      closeIxCard();
+      AGENT_UI.ixKey = "";
+    } catch (err) { toast("答复失败", err.message, "err"); }
+  };
+
+  if (item.kind === "question" && !defaultOpts.length) {
+    const input = h("input", "ix-input");
+    input.placeholder = "输入答复后发送（超时按取消处理）";
+    const ok = h("button", "prov-btn", "答复");
+    ok.onclick = () => send(input.value.trim());
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") send(input.value.trim()); });
+    card.appendChild(input);
+    opts.appendChild(ok);
+  } else {
+    defaultOpts.forEach((o) => {
+      const b = h("button", "prov-btn" + (o.startsWith("reject") ? " bad" : ""), LABELS[o] || o);
+      b.onclick = () => send(o);
+      opts.appendChild(b);
+    });
+  }
+  if (item.kind === "permission") {
+    opts.appendChild((() => {
+      const b = h("button", "prov-btn bad", "始终拒绝");
+      b.onclick = () => send("reject_always");
+      return b;
+    })());
+  }
+  card.appendChild(opts);
+  card.appendChild(h("div", "agent-note",
+    "限时未答复按" + (item.kind === "permission" ? "拒绝" : "取消") + "处理，不会静默放行。"));
+  document.body.appendChild(card);
+  ixCardEl = card;
+}
+
+setInterval(pollInteractions, 2500);

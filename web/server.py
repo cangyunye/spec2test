@@ -37,10 +37,11 @@ from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 from pydantic import BaseModel
 
+from devflow import agent_runtime
 from devflow.case_library import register_cases as register_adopted_cases
 from devflow.cli import _config, _thread_exists, apply_assignments
 from devflow.checklist.library import validate_rel_dir
-from devflow.config import settings
+from devflow.config import legacy_env_warnings, settings
 from devflow.doc_reader import read_doc
 from devflow.feature_split import next_case_id
 from devflow.doctor import first_run_notice
@@ -597,7 +598,7 @@ def _cleanup_doc_index(tid: str) -> None:
     覆盖两处：<DOC_INDEX_ROOT>/<tid>（聊天路径识别建）与 manifest.root 指向的
     目录（/api/doc/index 的 upload-<uuid> 建后经 doc_manifest 挂进会话）。
     """
-    from devflow.config import settings
+    from devflow.config import legacy_env_warnings, settings
 
     allowed = Path(settings.DOC_INDEX_ROOT).resolve()
     targets: list[Path] = [allowed / tid]
@@ -673,7 +674,7 @@ async def index_docs(
     返回的 manifest 原样传给 POST /api/sessions 的 doc_manifest 字段即可：
     会话澄清阶段会自动分章抽取，正文不整份进上下文。
     """
-    from devflow.config import settings
+    from devflow.config import legacy_env_warnings, settings
     from devflow.doc_index import build_doc_index, classify_docs
 
     if kinds is not None and len(files) != len(kinds):
@@ -753,9 +754,15 @@ def health() -> dict[str, Any]:
             "mode": "providers" if providers else "legacy",
         },
         "pipeline": {
-            "test_gen": __import__("os").getenv("TEST_GEN_PROVIDER", "llm"),
-            "code_search": __import__("os").getenv("CODE_SEARCH_PROVIDER", "mock"),
-            "code_edit": __import__("os").getenv("CODE_EDIT_PROVIDER", "mock"),
+            "test_gen": __import__("os").getenv("TEST_GEN_PROVIDER", "agent"),
+            "code_search": __import__("os").getenv("CODE_SEARCH_PROVIDER", "agent"),
+            "code_edit": __import__("os").getenv("CODE_EDIT_PROVIDER", "agent"),
+        },
+        "agents": {
+            "active": settings.AGENT_NAME,
+            "model": settings.AGENT_MODEL,
+            "permission_mode": settings.AGENT_PERMISSION_MODE,
+            "output_dir": settings.AGENT_OUTPUT_DIR,
         },
         "checkpoint_db": {"path": str(db_path), "exists": db_path.exists()},
     }
@@ -1529,7 +1536,7 @@ def _intake_doc_paths(graph: Any, tid: str, vals: dict[str, Any], text: str) -> 
     residual = 剥掉已处理路径后的残余正文：非空由前端按普通消息发送；为空则由
     端点直接启动抽取轮（clarify 的 manifest 分支不依赖用户消息）。
     """
-    from devflow.config import settings
+    from devflow.config import legacy_env_warnings, settings
     from devflow.doc_index import extract_doc_candidates, expand_doc_inputs, scan_existing_paths
     from devflow.doc_intake import intake_corpus
 
@@ -1968,6 +1975,9 @@ async def resume_interrupted_runs() -> None:
 
     只续跑停在「非门禁节点」的会话——门禁挂起说明在等用户决策，保持等待。
     """
+    for warn in legacy_env_warnings():
+        print(f"[migrate] {warn}", flush=True)
+    await _startup_agent_check()
     d = _runs_dir()
     if not d.is_dir():
         return
@@ -2016,5 +2026,34 @@ _note = first_run_notice()
 if _note:
     print(_note, flush=True)
 
+
+async def _startup_agent_check() -> None:
+    """可选启动自检：必选 Agent 不可用则拒绝启动（DEVFLOW_STARTUP_AGENT_CHECK=1 开启）。
+
+    默认关闭：探测要真起一次 ACP 握手，开发机/CI 里每次都跑太贵；需要时用
+    `devflow doctor`、`POST /api/agents/check` 或这个开关。
+    """
+    if os.getenv("DEVFLOW_STARTUP_AGENT_CHECK", "0").strip().lower() in ("0", "false", "no", "off", ""):
+        return
+    reports = await asyncio.to_thread(agent_runtime.list_agents)
+    bad = [r for r in reports if not r.get("ok")]
+    required = [r for r in bad if r.get("name") == settings.AGENT_NAME]
+    if required:
+        r = required[0]
+        raise RuntimeError(
+            f"Agent 自检失败，拒绝启动：{r['name']}（{r.get('detail')}）\n"
+            "修复：安装 OpenCode 并执行 `opencode auth login`；"
+            "或 DEVFLOW_AGENT=pi 并 `pi` 完成登录；"
+            "或 DEVFLOW_STARTUP_AGENT_CHECK=0 关闭启动自检"
+        )
+    for r in bad:
+        print(f"[agents] {r['name']} 不可用，相关阶段将失败：{r.get('detail')}", flush=True)
+
+
+# Agent 选择 / 模型列表 / 轮内交互（权限请求与 Agent 提问）
+from web.agent_api import interactions_router, router as agent_router  # noqa: E402
+
+app.include_router(agent_router)
+app.include_router(interactions_router)
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

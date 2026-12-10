@@ -94,7 +94,7 @@ async def test_code_gen_node_passes_snippet_to_provider(monkeypatch):
         "code_context": [
             {"file_path": "src/auth.py", "symbol_name": "Auth.login", "code_snippet": "def login(): ..."}
         ],
-        "opencode_sessions": {"code_gen": None},
+        "agent_session": {},
         "retry_count": {},
         "dead_letters": [],
         "current_stage": "code",

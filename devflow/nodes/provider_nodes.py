@@ -86,12 +86,28 @@ def _inc_retry(node_name: str, state: GlobalState) -> dict[str, int]:
     return retry_map
 
 
+def _agent_session_state(state: GlobalState) -> dict[str, Any]:
+    """取本线程的会话记录（并登记到运行时注册表，供 Provider 回查）。
+
+    会话的建立/恢复由 Provider 侧完成：节点不做 I/O，也不该在单测里拉起进程。
+    门禁决策在这里压成一段用户上下文，随本轮提示写回同一会话。
+    """
+    from ..agent_runtime import decision_digest, remember_state
+
+    session = dict(state.get("agent_session") or {})
+    digest = decision_digest(state)
+    if digest:
+        session["decision_digest"] = digest
+    remember_state(session)
+    return session
+
+
 def make_code_search_node(providers: Providers | None = None):
     """阶段二：代码检索节点。
 
     读取 state: requirement.project_root, requirement.target_modules,
-                 requirement.io_constraints, opencode_sessions.search
-    写入 state: code_context, opencode_sessions.search, current_stage,
+                 requirement.io_constraints, agent_session（本线程会话）
+    写入 state: code_context, agent_session, current_stage,
                 last_error / last_error_code / last_error_retryable / retry_count / dead_letters
     """
     p = providers or get_providers()
@@ -108,8 +124,8 @@ def make_code_search_node(providers: Providers | None = None):
         # 从需求中组装查询参数
         target_modules = req.get("target_modules") or []
         query_text = _build_search_query(req)
-        sessions = state.get("opencode_sessions") or {}
-        session_id = sessions.get("search")
+        session = _agent_session_state(state)
+        session_id = session.get("session_id")
 
         try:
             result = await p.code_search.search(
@@ -166,7 +182,7 @@ def make_code_search_node(providers: Providers | None = None):
 
         return {
             "code_context": code_context,
-            "opencode_sessions": {**sessions, "search": result["session_id"]},
+            "agent_session": {**session, "session_id": result["session_id"] or session_id},
             "last_error": None,
             "last_error_code": None,
             "last_error_retryable": None,
@@ -249,8 +265,8 @@ def make_graph_render_node(providers: Providers | None = None):
 def make_code_gen_node(providers: Providers | None = None):
     """阶段三：代码生成/修改节点。
 
-    读取 state: requirement, logic_graph, code_context, opencode_sessions.code_gen
-    写入 state: code_changes, opencode_sessions.code_gen, current_stage + SPEC 5 错误字段
+    读取 state: requirement, logic_graph, code_context, agent_session
+    写入 state: code_changes, agent_session, current_stage + SPEC 5 错误字段
     """
     p = providers or get_providers()
 
@@ -259,8 +275,8 @@ def make_code_gen_node(providers: Providers | None = None):
         project_root = req.get("project_root", "")
         logic_graph = state.get("logic_graph") or {}
         code_ctx = state.get("code_context") or []
-        sessions = state.get("opencode_sessions") or {}
-        session_id = sessions.get("code_gen")
+        session = _agent_session_state(state)
+        session_id = session.get("session_id")
 
         # 从 logic_graph 找出 is_modified=true 的节点，作为代码生成目标
         modified_nodes = [
@@ -363,14 +379,18 @@ def make_code_gen_node(providers: Providers | None = None):
 
         base: dict[str, Any] = {
             "code_changes": code_changes,
-            "opencode_sessions": {**sessions, "code_gen": result["session_id"]},
+            "agent_session": {**session, "session_id": result["session_id"] or session_id},
             "test_failure": None,  # 已消费（拼进 instruction），避免残留到下一轮
         }
+        provider_notes = [str(n) for n in (result.get("notes") or []) if n]
+        if provider_notes:
+            existing = base.get("notices") or list(state.get("notices") or [])[-49:]
+            base["notices"] = existing + [make_notice("info", n) for n in provider_notes]
         guard_notes = result.get("encoding_guard") or []
         if guard_notes:
             # 编码守卫动作（修复 / 还原了哪些文件）：走通知渠道，不进对话流
             base["notices"] = [
-                n for n in (state.get("notices") or []) if isinstance(n, dict)
+                n for n in (base.get("notices") or state.get("notices") or []) if isinstance(n, dict)
             ][-49:] + [
                 make_notice("warn", f"编码守卫：{n.get('path')}（{n.get('kind')}）{n.get('detail')}")
                 for n in guard_notes if isinstance(n, dict)
@@ -400,9 +420,9 @@ def make_test_gen_node(providers: Providers | None = None):
     """阶段三：测试生成节点。
 
     读取 state: requirement, logic_graph, code_changes, review_feedback,
-                opencode_sessions.test_gen, features, feature_questions,
+                agent_session, features, feature_questions,
                 manual_cases
-    写入 state: test_report, opencode_sessions.test_gen, retry_count,
+    写入 state: test_report, agent_session, retry_count,
                 current_stage + SPEC 5 错误字段
 
     两种模式：
@@ -436,8 +456,8 @@ def make_test_gen_node(providers: Providers | None = None):
         project_root = req.get("project_root", "")
         logic_graph = state.get("logic_graph") or {}
         code_changes = state.get("code_changes") or []
-        sessions = state.get("opencode_sessions") or {}
-        session_id = sessions.get("test_gen")
+        session = _agent_session_state(state)
+        session_id = session.get("session_id")
         requirement_only = not has_project_code(req)
         features = [f for f in (state.get("features") or []) if isinstance(f, dict)]
 
@@ -499,7 +519,7 @@ def make_test_gen_node(providers: Providers | None = None):
                     report["self_check"] = list(report.get("self_check") or []) + failed_notes
                 return {
                     "test_report": _with_manual(dict(report), state),
-                    "opencode_sessions": {**sessions, "test_gen": report["session_id"]},
+                    "agent_session": {**session, "session_id": report.get("session_id") or session_id},
                     "retry_count": retry_map,
                     "last_error": None,
                     "last_error_code": None,
@@ -549,7 +569,7 @@ def make_test_gen_node(providers: Providers | None = None):
         # code_changes.test_passed 保持 None，等 test_run 回填。
         return {
             "test_report": _with_manual(dict(report), state),
-            "opencode_sessions": {**sessions, "test_gen": report["session_id"]},
+            "agent_session": {**session, "session_id": report.get("session_id") or session_id},
             "last_error": None,
             "last_error_code": None,
             "last_error_retryable": None,

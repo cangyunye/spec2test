@@ -148,8 +148,8 @@ class TestEnvUpdatesFromProbes:
     def test_opencode_and_archify_proposed_on_defaults(self):
         updates = env_updates_from_probes(_probes_all_ok(), {})
         keys = {u["key"]: u["new"] for u in updates}
-        assert keys["CODE_EDIT_PROVIDER"] == "opencode"
-        assert keys["TEST_GEN_PROVIDER"] == "opencode"
+        assert keys["CODE_EDIT_PROVIDER"] == "agent"
+        assert keys["TEST_GEN_PROVIDER"] == "agent"
         assert keys["CODE_GRAPH_RENDER_PROVIDER"] == "archify"
 
     def test_codegraph_index_ready_wins_search(self):
@@ -168,7 +168,7 @@ class TestEnvUpdatesFromProbes:
             _probe("opencode", True),
         ]
         keys = {u["key"]: u["new"] for u in env_updates_from_probes(probes, {})}
-        assert keys["CODE_SEARCH_PROVIDER"] == "opencode"
+        assert keys["CODE_SEARCH_PROVIDER"] == "agent"
 
     def test_user_customized_value_not_touched(self):
         current = {"CODE_EDIT_PROVIDER": "my-own-backend", "CODE_GRAPH_RENDER_PROVIDER": "mermaid"}

@@ -179,7 +179,7 @@ class TestTestGenNodeRequirementOnly:
             "requirement": _requirement_only_requirement(),
             "logic_graph": {},
             "code_changes": [],
-            "opencode_sessions": {},
+            "agent_session": {},
         }
         out = await node.async_version(state)  # type: ignore[attr-defined]
         assert out.get("last_error_code") is None
@@ -201,7 +201,7 @@ class TestTestGenNodeRequirementOnly:
                 ],
             },
             "code_changes": [],
-            "opencode_sessions": {},
+            "agent_session": {},
         }
         out = await node.async_version(state)  # type: ignore[attr-defined]
         assert out.get("last_error_code") is None
@@ -217,7 +217,7 @@ class TestTestGenNodeRequirementOnly:
             "requirement": {**_requirement_only_requirement(), "project_root": "/w"},
             "logic_graph": {},
             "code_changes": [],
-            "opencode_sessions": {},
+            "agent_session": {},
         }
         out = await node.async_version(state)  # type: ignore[attr-defined]
         assert out.get("last_error_code"), "代码模式无变更应报错"

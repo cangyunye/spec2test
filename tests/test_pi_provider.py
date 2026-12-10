@@ -252,7 +252,7 @@ def test_env_updates_pi_only_when_opencode_absent():
     # OpenCode 已可用时不建议 pi，避免两套建议打架
     updates2 = env_updates_from_probes(_fake_reports(pi_installed=True, opencode_ok=True), {})
     by_key2 = {u["key"]: u["new"] for u in updates2}
-    assert by_key2.get("CODE_EDIT_PROVIDER") == "opencode"
+    assert by_key2.get("CODE_EDIT_PROVIDER") == "agent"
 
 
 def test_install_pi_manual_when_npm_missing(monkeypatch):

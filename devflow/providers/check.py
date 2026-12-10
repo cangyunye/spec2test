@@ -64,42 +64,19 @@ def probe_archify() -> dict[str, Any]:
 
 
 async def probe_opencode() -> dict[str, Any]:
-    """探测 OpenCode HTTP 服务（只做轻量连通性检查，不抛异常）。"""
-    base_url = (settings.OPENCODE_BASE_URL or "").rstrip("/")
-    if not base_url:
-        return {
-            "name": "opencode",
-            "ok": False,
-            "detail": "OPENCODE_BASE_URL 未配置（将走 Mock）",
-        }
-    try:
-        import httpx
+    """探测 OpenCode：ACP 握手 + 临时会话读 configOptions（登录/能力/模型）。
 
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(base_url)
-        ok = resp.status_code < 500
-        return {
-            "name": "opencode",
-            "ok": ok,
-            "detail": f"{base_url} → HTTP {resp.status_code}"
-            + ("（已响应）" if ok else "（服务异常，将走 Mock）"),
-        }
-    except ImportError:
-        return {
-            "name": "opencode",
-            "ok": False,
-            "detail": "httpx 未安装，无法探测 OpenCode（将走 Mock）",
-        }
-    except Exception as e:  # noqa: BLE001 - 自检需吞掉全部连接错误
-        return {
-            "name": "opencode",
-            "ok": False,
-            "detail": f"{base_url} 连接失败: {type(e).__name__}: {str(e)[:120]}（将走 Mock）",
-        }
+    不再探测 HTTP 端口——OpenCode 只走 ACP，凭据由 opencode 本体管理。
+    """
+    import asyncio
+
+    from ..agent_runtime import probe_agent
+
+    return await asyncio.to_thread(probe_agent, "opencode")
 
 
 def probe_pi() -> dict[str, Any]:
-    """探测 pi CLI（@mariozechner/pi-coding-agent，shutil.which 轻量检查）。"""
+    """探测 pi CLI（shutil.which 轻量检查）。"""
     bin_path = shutil.which(settings.PI_BIN or "pi")
     if bin_path is None:
         return {
@@ -112,7 +89,10 @@ def probe_pi() -> dict[str, Any]:
     return {
         "name": "pi",
         "ok": True,
-        "detail": f"pi: {bin_path}; 模型: {model}",
+        "detail": (
+            f"pi: {bin_path}; 模型: {model}; 交互能力: 无（权限只能工具白名单）；"
+            "`pi auth check` 只校验凭据存在、不校验有效期，真实可用性需一次试跑"
+        ),
         "bin_ok": True,
     }
 

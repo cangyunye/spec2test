@@ -366,7 +366,7 @@ def _state(**kw: Any) -> dict[str, Any]:
         "requirement": _req(project_root=""),
         "logic_graph": {"nodes": [], "edges": []},
         "code_changes": [],
-        "opencode_sessions": {"test_gen": None},
+        "agent_session": {},
         "review_feedback": None,
         "features": [_feat("F1", "购物车"), _feat("F2", "优惠券")],
         "feature_questions": [],

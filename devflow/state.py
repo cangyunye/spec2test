@@ -167,10 +167,23 @@ class Feature(TypedDict, total=False):
     is_modified: bool
 
 
-class OpenCodeSessions(TypedDict, total=False):
-    search: Optional[str]
-    code_gen: Optional[str]
-    test_gen: Optional[str]
+class AgentSessionState(TypedDict, total=False):
+    """一条流程线程绑定的 Agent 会话（跨阶段复用同一条对话）。
+
+    字段与 agent_hub.SessionRef 对齐，节点只读写这里，不直接持有 SDK 对象。
+    """
+
+    agent: str
+    session_id: Optional[str]
+    cwd: str
+    permission_mode: str            # plan | scope | build | auto
+    model: Optional[str]
+    mode: Optional[str]
+    output_dir: Optional[str]
+    transcript_path: Optional[str]
+    handoff_from: Optional[str]     # 交接来源会话标识（重建时记录）
+    status: str                     # active | waiting_input | detached | closed
+    updated_at: str
 
 
 class CodeChange(TypedDict, total=False):
@@ -223,7 +236,10 @@ class GlobalState(TypedDict, total=False):
                                              # 条目 {id, level: info|warn, text, at}，web 经事件总线实时推送
 
     # ── 3. 子系统会话映射 ──────────────────────────────
-    opencode_sessions: OpenCodeSessions
+    # 一条流程线程一条 Agent 会话：检索/改码/测试设计都在同一会话追加轮次
+    agent_session: AgentSessionState
+    # 待用户答复的权限请求 / Agent 提问（Web/CLI 答复后清空对应条目）
+    pending_interactions: list[dict[str, Any]]
 
     # ── 4. 流程控制字段 ────────────────────────────────
     session_title: str                        # 会话名称：澄清阶段从主要功能生成（LLM 起名，失败退 project_context 截断）

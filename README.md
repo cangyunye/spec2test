@@ -295,8 +295,11 @@ python3 -m devflow.cli check-providers   # 各后端可用性自检
 ## 已知限制
 
 - 仓库历史中出现的测试 Key 已吊销，不可使用；请配置自己的 Key
-- 代码检索 / 代码生成的真实执行依赖 OpenCode 或 CodeGraph 本地部署，默认 mock
-- `*_PROVIDER=opencode` 的检索 / 改码走自造 serve 端点（`/api/v1/code/search|generate`），官方 `opencode serve` 未提供，须用 `pi` 或 `TEST_GEN_PROVIDER=opencode`（opencode run 命令行）；详见 QUICKSTART「执行后端与模型选择」
+- 检索 / 改码 / 测试设计走**同一 Agent 会话**（ACP），需要本机装好 `opencode`（`opencode auth login`）
+  或 `pi`；默认 `CODE_*_PROVIDER=agent`，离线可切 `mock` / `codegraph`
+- **破坏性变更**：自定义 HTTP 通道与 `OPENCODE_BASE_URL` / `OPENCODE_API_TOKEN` 已删除，
+  残留配置被忽略；旧线程的 `opencode_sessions` 不再使用，恢复时按交接规则新建会话
+  （旧 Agent 上下文不迁移，需求与已有产物仍在 state 里）
 - 会话列表不含墙钟时间（checkpoint 未存时间戳），按最近活动排序
 - 远程环境与桌面 UI 自动化：只产出可拿到目标环境执行的用例与脚本，不在本机代跑（test_run 带原因跳过）；环境预检在 devflow 所在机器上跑，远程目标机的编码与工具需人工确认（门禁标「未检查」）
 - 自动化脚本由模型按用例生成，断言质量取决于模型与被测系统可观测性；无法自动化的用例以 `pytest.skip` 标注原因，不会伪装通过
