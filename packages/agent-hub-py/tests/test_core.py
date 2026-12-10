@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -288,3 +292,64 @@ def test_unsupported_mode_is_rejected_not_silently_widened(tmp_path):
     with pytest.raises(ValueError) as ei:
         agent_hub.open_session("pi", str(tmp_path), adapter=PiAdapter("/bin/true"), permission_mode="scope")
     assert "scope" in str(ei.value) and "无法强制" in str(ei.value)
+
+
+def test_question_timeout_cancels_and_records_kind(tmp_path):
+    """提问超时要按 cancel 收尾，不能把空字符串当回答。"""
+
+    async def scenario():
+        broker = InteractionBroker(timeout=0.05)
+        session = await agent_hub.aopen_session("fake", str(tmp_path), adapter=FakeAdapter(), broker=broker)
+        result = await session.turn("ASK_QUESTION")
+        records = [e for e in session.read_transcript() if e["type"] == "interaction_timeout"]
+        await session.close()
+        return result, records
+
+    result, records = asyncio.run(scenario())
+    assert result.text == "answer:cancel"  # 超时默认值即 cancel，不伪造回答
+    assert records and records[0]["kind"] == "question"
+
+
+def test_elicitation_maps_answer_to_accept_and_empty_to_cancel(tmp_path):
+    """ACP elicitation：有答复回 accept，无答复/超时回 cancel（不伪造空内容）。"""
+    from acp import schema
+
+    from agent_hub.adapters.acp import _AcpSession
+    from agent_hub.permissions import PermissionPolicy
+
+    async def elicit(answer: str | None):
+        broker = InteractionBroker(timeout=0.05)
+        sess = _AcpSession(
+            adapter=None,  # type: ignore[arg-type]  # 只测回调映射，不连进程
+            cwd=str(tmp_path),
+            policy=PermissionPolicy(mode="build", project_root=str(tmp_path)),
+        )
+
+        async def ask(kind, question, options, **extra):
+            req = broker.register("s1", kind, question, options=options, tool_call=extra.get("tool_call"))
+            if answer is not None:
+                broker.respond(req.id, answer)
+            return (await broker.wait(req)).value
+
+        sess.set_ask(ask)
+        mode = SimpleNamespace(requested_schema=SimpleNamespace(properties={"env": {}}))
+        return await sess.create_elicitation("部署环境？", mode)
+
+    accepted = asyncio.run(elicit("dev"))
+    assert isinstance(accepted, schema.AcceptElicitationResponse)
+    assert accepted.content == {"env": "dev"}  # SDK 要求 dict，不是裸字符串
+    assert isinstance(asyncio.run(elicit(None)), schema.CancelElicitationResponse)
+
+
+def test_interaction_example_runs(tmp_path):
+    """README/4.4 的交互示例必须能直接跑（假适配器，无需凭据）。"""
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "AGENT_HUB_STATE_DIR": str(tmp_path / "state")}
+    proc = subprocess.run(
+        [sys.executable, str(root / "examples" / "interactions.py")],
+        capture_output=True, text=True, env=env, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "permission turn: permission:allow" in proc.stdout
+    assert "question turn: answer:dev" in proc.stdout
+    assert "timeout turn: permission:deny" in proc.stdout

@@ -21,7 +21,7 @@
 - [x] 3.2 `session/load` 恢复：能力广告判断、历史回放归档、恢复失败错误；验证成功、不支持、标识无效三条路径
 - [x] 3.3 配置项：读 `configOptions`（`model` / `mode`）并 `set_config_option`、`set_session_mode`；验证设置成功、拒绝、不可用三类
 - [x] 3.4 权限请求转交：允许一次/始终允许/拒绝的映射与记录；用 `OPENCODE_CONFIG_CONTENT={"permission":{"edit":"ask"}}` 的 live 测试验证请求可达，并验证人工答复、自动策略、超时拒绝
-- [ ] 3.5 Agent 提问（表单/URL elicitation）转交与答复；验证正常答复、用户取消、超时
+- [x] 3.5 Agent 提问（表单/URL elicitation）转交与答复；验证正常答复（单字段按 schema 字段名映射）、用户取消（`cancel` 不当作答复）、超时（回 cancel，不伪造内容）
 - [x] 3.6 文件/终端回调与工作目录边界；验证允许读取、拒绝写入、越界拒绝、命令拒绝
 - [x] 3.7 取消、崩溃与关闭清理；验证轮次取消后会话可继续、无孤儿进程、重复关闭幂等
 - [x] 3.8 额外更新映射：`config_option_update` 同步当前模型/模式，`available_commands_update`/`session_info_update`/`usage_update` 归类为元事件，`user_message_chunk` 归入恢复历史；验证不污染轮次结果
@@ -33,7 +33,7 @@
 - [x] 4.1 实现 `InteractionBroker`：登记、查询、答复、超时；验证并发多线程互相隔离
 - [x] 4.2 交互事件结构与稳定字段（id / kind / question / options / session / turn / created_at）；验证序列化与超时记录
 - [x] 4.3 无人处理策略：权限拒绝、提问取消、事件落 transcript；验证超时后轮次行为符合 spec
-- [ ] 4.4 交互文档与示例（人工答复、自动策略、超时）；验证示例可运行
+- [x] 4.4 交互文档与示例（人工答复、自动策略、超时）：README「Interactions」+ `examples/interactions.py`；测试用假适配器实跑示例，校验三条输出
 
 ## 5. 原生适配器与占位
 
@@ -45,11 +45,11 @@
 
 ## 6. 调度与选择
 
-- [ ] 6.1 线程级 Agent/模型选择与亲和；验证阶段调用不换 Agent
-- [ ] 6.2 可重试失败转移 + 交接重建；验证超时转移、交接内容、不可重试终止、全部失败聚合
-- [ ] 6.3 每 Agent 并发上限、超时、熔断；验证并发受限、熔断打开、冷却恢复
-- [ ] 6.4 模型缓存与按 Agent 刷新；验证未登录、刷新后变化
-- [ ] 6.5 调度与选择文档；验证示例配置能建会话、列模型并完成两轮
+- [x] 6.1 线程级 Agent/模型选择与亲和：会话建立时选定并由 `agent_session` 持久化，阶段不重新选型；显式切换只对新建会话生效。验证阶段调用不换 Agent、同会话并发轮次被拒
+- [x] 6.2 ~~可重试失败转移 + 交接重建~~ **v1 不做，已降级**：只保留恢复失败时用 `handoff_context()` 重建同 Agent 会话；跨 Agent 转移、候选聚合、熔断不在 v1（理由见 design 决策 8 与 agent-scheduler Non-Goals）
+- [x] 6.3 ~~每 Agent 并发上限、超时、熔断~~ **v1 不做，已降级**：保留单会话串行（`SessionBusyError`）与轮次超时；per-Agent 并发配额与熔断未实现
+- [x] 6.4 模型缓存与按 Agent 刷新：适配器实例缓存，`?refresh=1` 重新探测；测试验证重复调用只拉起一次、刷新后再探测
+- [x] 6.5 调度与选择文档：库 README「Thread selection and scheduling (v1 scope)」写明选择、亲和、重建与不做项；`examples/interactions.py` 可运行
 
 ## 7. DevFlow 集成
 
@@ -74,7 +74,7 @@
 - [x] 8.1 `python -m build` 生成 wheel 与 sdist，包含 MIT LICENSE 与公开模块
 - [x] 8.2 全新 venv 安装 wheel，假 Agent 跑两轮 + 一次交互答复；验证导入、会话、交互、结果
 - [x] 8.3 运行库测试、DevFlow 全量测试与 Web 契约测试，无回归；记录命令与结果
-- [ ] 8.4 发布前检查：PyPI 名称、License、版本号、changelog
+- [x] 8.4 发布前检查：PyPI `agent-hub-py` 可用（404），`agent-hub` 已被占用（200）→ 发行名维持 `agent-hub-py`；License 为 MIT（wheel metadata 已验）；版本 0.1.0；新增 `packages/agent-hub-py/CHANGELOG.md`
 - [x] 8.5 live 冒烟：真实 OpenCode 建会话→设模型→两轮→恢复→`permission.edit=ask` 触发一次权限请求；真实 Pi `--session-id` 两轮；默认跳过
 
 ## 遗留 / 已知限制（实现后记录）

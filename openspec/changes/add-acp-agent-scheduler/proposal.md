@@ -31,7 +31,7 @@ DevFlow 本身是「从 spec 到测试到自动化的全流程约束与用户引
 - `agent-session`: 会话与流程线程绑定、同会话多轮、输出回灌、人在环输入、阶段推进与门禁、会话交接与清理。
 - `acp-client`: ACP 客户端子集——连接、会话建立与恢复、轮次与流式更新、配置项（模型/模式）、权限与提问、文件/终端回调、取消与清理。
 - `agent-runtime`: 统一会话抽象、事件模型、能力声明、Agent/模型发现、健康探测，以及 ACP 与非 ACP 适配器的归一化边界。
-- `agent-scheduler`: 线程级 Agent 选择、会话亲和、失败转移与交接、每 Agent 隔离与结果收敛。
+- `agent-scheduler`: 线程级 Agent 选择、会话亲和、恢复失败重建与统一轮次结果（v1 不做跨 Agent 失败转移与熔断，见 design 决策 8）。
 - `agent-permissions`: 四态权限模式、按 Agent 编译与强制级别、`scope` 路径边界、权限审计。
 - `agent-library`: 独立发行包的公开 API、依赖边界、构建与外部项目导入验证，确保不依赖 DevFlow。
 - `devflow-agent-integration`: DevFlow 阶段、门禁、启动自检、Web 交互与线程状态映射到新库。

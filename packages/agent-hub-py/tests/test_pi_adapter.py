@@ -186,3 +186,27 @@ def test_plan_mode_uses_read_only_allowlist():
     table = compile_mode_table("pi")
     assert table["plan"] is Enforcement.ENFORCED
     assert table["scope"] is Enforcement.UNSUPPORTED
+
+
+def test_list_models_cached_until_refresh(tmp_path):
+    """模型表只在首次与 refresh 时探测，避免每次开菜单都拉起 pi。"""
+    binary = tmp_path / "pi"
+    counter = tmp_path / "count"
+    binary.write_text(
+        "#!/bin/sh\n"
+        f'echo x >> "{counter}"\n'
+        "cat <<'T'\n" + MODEL_TABLE + "T\n",
+        encoding="utf-8",
+    )
+    binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    from agent_hub.adapters.pi import PiAdapter
+
+    adapter = PiAdapter(str(binary))
+
+    first = _run(adapter.list_models())
+    second = _run(adapter.list_models())
+    assert [m.id for m in first] == [m.id for m in second]
+    assert len(counter.read_text().splitlines()) == 1
+
+    _run(adapter.list_models(refresh=True))
+    assert len(counter.read_text().splitlines()) == 2

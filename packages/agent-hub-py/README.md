@@ -28,8 +28,45 @@ finally:
 ```
 
 `turn` blocks. Inside an asyncio program use `aopen_session` / `aturn` instead.
-Pending permission/question requests are exposed via the `on_interaction` callback
-and answered with `respond(session, interaction_id, "allow" | "deny" | ...)`.
+A turn can also block waiting for a human — see *Interactions* below.
+
+## Interactions
+
+A permission request or an agent question must be answered by a human; the turn
+stays suspended until then. Poll `pending_interactions` from another thread and
+reply with `respond`; the values are agent-neutral (`allow`, `deny`, free text).
+
+```python
+import threading
+
+from agent_hub import open_session, turn, pending_interactions, respond, close_session
+
+session = open_session("opencode", "/path/to/project", permission_mode="build")
+
+def answer() -> None:
+    for req in pending_interactions(session):      # kind: "permission" | "question"
+        respond(session, req["id"], "allow" if req["kind"] == "permission" else "dev")
+
+threading.Thread(target=answer, daemon=True).start()
+result = turn(session, "把 demo.py 的 add 改成加号")
+close_session(session)
+```
+
+Unanswered requests time out (120s by default) and close as `deny` for
+permissions and `cancel` for questions — the library never silently allows a
+request it had to ask about.
+
+## Thread selection and scheduling (v1 scope)
+
+- One flow thread owns one agent and one model, chosen when the session is
+  created; stage-level calls must not re-select.
+- Explicitly switching agent or model applies to **new** sessions/threads.
+- Recovering a thread prefers the saved session; if it cannot be resumed,
+  rebuild it with `handoff_context(...)` instead of pretending continuity.
+- v1 deliberately has **no** cross-agent failover, per-agent concurrency caps or
+  circuit breakers. The handoff text helper and typed errors are enough to add
+  them when a real workflow needs more than one agent per thread.
+
 
 ## Permission modes
 

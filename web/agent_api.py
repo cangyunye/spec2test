@@ -58,9 +58,10 @@ def list_agent_models(name: str, refresh: int = 0) -> dict[str, Any]:
 
 @router.post("/active")
 def set_active_agent(body: ActiveAgentBody) -> dict[str, Any]:
-    """切换当前线程使用的 Agent / 模型（进程内生效，不改 .env）。
+    """切换默认 Agent / 模型（进程内生效，不改 .env）。
 
-    已建立的会话不受影响：新会话才用新选择，切 Agent 走交接（thread 状态里保留旧会话标识）。
+    只影响**新建会话**：已建立的会话继续用原 Agent（v1 不做跨 Agent 失败转移与
+    中途换 Agent 的交接，见库 README「Thread selection and scheduling」）。
     """
     if body.name:
         if body.name not in agent_hub_names():

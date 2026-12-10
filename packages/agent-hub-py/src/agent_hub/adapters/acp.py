@@ -214,9 +214,17 @@ class _AcpSession(AdapterSession):
 
     async def create_elicitation(self, message: str, mode: Any, **kwargs: Any) -> Any:
         answer = await self.ask("question", message, [], tool_call={"mode": str(mode)})
-        if not answer:
+        if answer in ("", "cancel"):  # 超时/取消的默认值也是 "cancel"，不能当答复
             return schema.CancelElicitationResponse()
-        return schema.AcceptElicitationResponse(content=answer)
+        props = getattr(getattr(mode, "requested_schema", None), "properties", None)
+        if not isinstance(props, dict):
+            content = None  # url elicitation：用户只确认打开了链接
+        elif len(props) == 1:
+            content = {next(iter(props)): answer}
+        else:
+            # 一句话答复无法填多个表单字段；用通用键让 Agent 至少拿到原文
+            content = {"text": answer}
+        return schema.AcceptElicitationResponse(content=content)
 
     # -- adapter session API ------------------------------------------
     async def prompt(self, text: str, *, on_event: EventSink | None = None, timeout: float | None = None) -> TurnResult:
