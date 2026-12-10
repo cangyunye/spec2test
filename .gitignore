@@ -21,6 +21,12 @@ data/
 # Python 构建/打包产物
 *.egg-info/
 build/
+dist/
+
+# IDE 本地状态
+.openidea/
 
 # ZCode 本地工具状态
 .zcode/
+# 需求产出目录（AGENT_OUTPUT_DIR 默认值）
+output/

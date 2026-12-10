@@ -22,7 +22,15 @@ dependencies = [
     "python-multipart>=0.0.9",
     # 需求文档解析（.docx）
     "python-docx>=1.1.0",
+    # ACP 会话库（本仓库内 workspace 成员，独立发行 agent-hub-py）
+    "agent-hub-py",
 ]
+
+[tool.uv.workspace]
+members = ["packages/agent-hub-py"]
+
+[tool.uv.sources]
+agent-hub-py = { workspace = true }
 
 [project.optional-dependencies]
 dev = [
