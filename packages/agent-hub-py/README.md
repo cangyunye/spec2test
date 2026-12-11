@@ -8,6 +8,9 @@ ACP-first long-session agent library. One flow thread == one agent session.
 pip install agent-hub-py
 ```
 
+> Status: 0.1.0, **not yet published to PyPI**. Until it is, consume it from this
+> workspace (`uv sync` at the repo root installs it as a workspace member).
+
 ## Use
 
 ```python
