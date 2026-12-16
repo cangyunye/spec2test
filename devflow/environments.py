@@ -148,6 +148,47 @@ def get_environment(env_id: str, project_root: str = "", root: Path | None = Non
     return _read_env(path)
 
 
+def _apply_meta_override(meta: dict[str, Any] | None, override: dict[str, Any] | None) -> dict[str, Any]:
+    """表单显式字段优先于 AI/兜底推断（仅非空才覆盖）。"""
+    m = dict(meta or {})
+    ov = override or {}
+    if str(ov.get("name") or "").strip():
+        m["name"] = str(ov["name"]).strip()
+    if str(ov.get("kind") or "").strip():
+        m["kind"] = str(ov["kind"]).strip().lower()
+    for key in ("platforms", "services", "apps"):
+        vals = _list_val(ov.get(key))
+        if vals:
+            m[key] = vals
+    return m
+
+
+def missing_info_hints(meta: dict[str, Any], body: str) -> list[str]:
+    """整理后的轻量缺口提示（不阻塞保存；只提示常见连接/启动信息缺失）。"""
+    m = normalize_meta(meta)
+    low = str(body or "").lower()
+    services = {str(x).lower() for x in m.get("services") or []}
+    hints: list[str] = []
+    if "ssh" in services or "ssh" in low:
+        ssh_lines = "\n".join(ln for ln in low.splitlines() if "ssh" in ln)
+        has_ssh_detail = bool(re.search(
+            r"(?:\d{1,3}\.){3}\d{1,3}|ssh\s+\S+|主机|host|端口|port|用户|user|@", ssh_lines
+        ))
+        if not has_ssh_detail:
+            hints.append("SSH：未看到测试机地址 / 端口 / 用户等连接信息")
+    if "web" in services or "web" in low or "http://" in low or "https://" in low:
+        if not re.search(r"https?://", low):
+            hints.append("Web：未看到可测试的 URL（http/https）")
+    if "database" in services or any(k in low for k in ("mysql", "postgres", "oracle", "jdbc", "数据库")):
+        has_engine = any(k in low for k in ("mysql", "postgres", "postgresql", "sqlserver", "oracle", "sqlite"))
+        has_conn = any(k in low for k in ("jdbc:", "mysql", "psql", "redis-cli", "客户端", "port", "端口", ":3306", ":5432"))
+        if not (has_engine and has_conn):
+            hints.append("数据库：未看到类型 / 连接地址 / 客户端或 JDBC 连接方式")
+    if m.get("apps") and not any(k in low for k in ("启动", "进程", "start", "restart", "日志", "服务")):
+        hints.append("应用与进程：未看到应用/进程启动方式或日志位置")
+    return hints[:4]
+
+
 def save_environment(
     env_id: str,
     content: str,
@@ -155,6 +196,7 @@ def save_environment(
     project_root: str = "",
     root: Path | None = None,
     name: str = "",
+    meta_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     base = root or resolve_root(project_root)
     path = _env_path(env_id, base)
@@ -163,6 +205,7 @@ def save_environment(
     if not raw.lstrip().startswith("---"):
         meta, body = {}, raw.strip()
     meta = normalize_meta(meta, fallback_name=name or env_id)
+    meta = normalize_meta(_apply_meta_override(meta, meta_override), fallback_name=name or env_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_environment_doc(meta, body), encoding="utf-8")
     return _read_env(path)
@@ -220,17 +263,23 @@ def _strip_fences(text: str) -> str:
     return m.group(1).strip() if m else t
 
 
-async def normalize_environment_text(
-    text: str, *, env_id: str = "", name: str = ""
-) -> tuple[str, bool]:
-    """自然语言 → 标准环境 Markdown。返回 (content, ai_normalized)。"""
+async def _normalize_environment(
+    text: str,
+    *,
+    env_id: str = "",
+    name: str = "",
+    meta_override: dict[str, Any] | None = None,
+) -> tuple[str, bool, list[str]]:
     raw = str(text or "").strip()
     if raw.lstrip().startswith("---"):
         meta, body = _parse_frontmatter(raw)
         if meta:
-            return render_environment_doc(normalize_meta(meta, fallback_name=name or env_id), body), False
+            meta = normalize_meta(_apply_meta_override(meta, meta_override), fallback_name=name or env_id)
+            content = render_environment_doc(meta, body)
+            return content, False, missing_info_hints(meta, body)
     skill = _skill_text()
     meta_call: dict[str, Any] = {}
+    out: str | None = None
     try:
         from .llm_client import invoke_text
 
@@ -242,13 +291,45 @@ async def normalize_environment_text(
         out = _strip_fences(out)
         parsed_meta, body = _parse_frontmatter(out)
         if not meta_call.get("mock") and parsed_meta and body.strip():
-            return render_environment_doc(
-                normalize_meta(parsed_meta, fallback_name=name or env_id), body
-            ), True
+            meta = normalize_meta(_apply_meta_override(parsed_meta, meta_override), fallback_name=name or env_id)
+            content = render_environment_doc(meta, body)
+            return content, True, missing_info_hints(meta, body)
     except Exception as e:  # noqa: BLE001 - Agent 不可用回退确定性包裹
         logger.warning("环境文档规范化失败，回退最小包裹：%s", e)
-    meta = _guess_meta(raw, env_id=env_id, name=name)
-    return render_environment_doc(meta, raw), False
+    meta_raw = _guess_meta(raw, env_id=env_id, name=name)
+    meta_raw = _apply_meta_override(meta_raw, meta_override)
+    meta = normalize_meta(meta_raw, fallback_name=name or env_id)
+    return render_environment_doc(meta, raw), False, missing_info_hints(meta, raw)
+
+
+async def normalize_environment_text(
+    text: str, *, env_id: str = "", name: str = ""
+) -> tuple[str, bool]:
+    """自然语言 → 标准环境 Markdown。返回 (content, ai_normalized)。"""
+    content, ai_norm, _hints = await _normalize_environment(text, env_id=env_id, name=name)
+    return content, ai_norm
+
+
+async def normalize_environment_doc(
+    text: str,
+    *,
+    env_id: str = "",
+    name: str = "",
+    kind: str = "",
+    platforms: list[str] | str | None = None,
+    services: list[str] | str | None = None,
+    apps: list[str] | str | None = None,
+) -> dict[str, Any]:
+    """带表单显式头部 + 轻量缺口提示的一次性规范化结果。"""
+    content, ai_norm, hints = await _normalize_environment(
+        text,
+        env_id=env_id,
+        name=name,
+        meta_override={
+            "name": name, "kind": kind, "platforms": platforms, "services": services, "apps": apps,
+        },
+    )
+    return {"content": content, "ai_normalized": ai_norm, "hints": hints}
 
 
 def fingerprint(content: str) -> str:
@@ -260,6 +341,8 @@ __all__ = [
     "fingerprint",
     "get_environment",
     "list_environments",
+    "missing_info_hints",
+    "normalize_environment_doc",
     "normalize_environment_text",
     "normalize_meta",
     "render_environment_doc",

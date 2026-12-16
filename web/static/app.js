@@ -1950,6 +1950,10 @@ function renderEnvManager() {
         const rec = await api(`/api/environments/${encodeURIComponent(e.id)}`);
         $("envEditId").value = rec.id;
         $("envEditName").value = rec.name || "";
+        $("envEditKind").value = rec.kind || "shared";
+        $("envEditPlatforms").value = (rec.platforms || []).join(", ");
+        $("envEditServices").value = (rec.services || []).join(", ");
+        $("envEditApps").value = (rec.apps || []).join(", ");
         $("envEditText").value = rec.raw || "";
         $("envEditHint").textContent = `已载入 ${rec.id}`;
       } catch (err) { toast("读取失败", err.message, "err"); }
@@ -1963,49 +1967,89 @@ function renderEnvManager() {
   });
   wrap.appendChild(envList);
   const envForm = h("div", "dl-form envmg-form");
+  const envMetaPayload = () => ({
+    kind: $("envEditKind").value || "shared",
+    platforms: $("envEditPlatforms").value.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
+    services: $("envEditServices").value.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
+    apps: $("envEditApps").value.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
+  });
   const idRow = h("div", "field-row");
   const idField = h("div", "field");
-  idField.append(h("label", null, "环境 id（文件名）"), Object.assign(h("input", "dl-input mono"), {
+  idField.append(h("label", null, "环境 id（文件名，必填）"), Object.assign(h("input", "dl-input mono"), {
     id: "envEditId", placeholder: "如 qa-win11-order", spellcheck: "false",
   }));
   const nameField = h("div", "field");
-  nameField.append(h("label", null, "环境名称"), Object.assign(h("input", "dl-input"), {
+  nameField.append(h("label", null, "环境名称（必填）"), Object.assign(h("input", "dl-input"), {
     id: "envEditName", placeholder: "如 订单测试环境（Windows）",
   }));
-  idRow.append(idField, nameField);
+  const kindField = h("div", "field");
+  const kindSel = h("select", "dl-select");
+  [["test", "test（测试环境）"], ["dev", "dev（开发环境）"], ["shared", "shared（共用）"]]
+    .forEach(([v, label]) => kindSel.appendChild(new Option(label, v)));
+  kindSel.id = "envEditKind";
+  kindField.append(h("label", null, "环境类型"), kindSel);
+  idRow.append(idField, nameField, kindField);
   envForm.appendChild(idRow);
+  const tagRow = h("div", "field-row");
+  const tf1 = h("div", "field");
+  tf1.append(h("label", null, "平台 platforms（可选，逗号分隔）"), Object.assign(h("input", "dl-input"), {
+    id: "envEditPlatforms", placeholder: "windows, linux, macos", spellcheck: "false",
+  }));
+  const tf2 = h("div", "field");
+  tf2.append(h("label", null, "服务 services（可选，逗号分隔）"), Object.assign(h("input", "dl-input"), {
+    id: "envEditServices", placeholder: "ssh, web, database", spellcheck: "false",
+  }));
+  tagRow.append(tf1, tf2);
+  envForm.appendChild(tagRow);
+  const appField = h("div", "field");
+  appField.append(h("label", null, "部署应用/进程名 apps（可选，逗号分隔）"), Object.assign(h("input", "dl-input"), {
+    id: "envEditApps", placeholder: "order-web, order-api", spellcheck: "false",
+  }));
+  envForm.appendChild(appField);
   const taField = h("div", "field");
-  taField.append(h("label", null, "自然语言 / 标准 Markdown 内容"), Object.assign(h("textarea", "dl-input"), {
+  taField.append(h("label", null, "自然语言说明（AI 会整理成标准 Markdown；也可直接编辑标准 Markdown）"), Object.assign(h("textarea", "dl-input"), {
     id: "envEditText", rows: 9, spellcheck: "false",
-    placeholder: "例：有一台 Windows 测试机 192.168.1.20，ssh 端口 22，用户 tester…… Web 测试地址 http://...；MySQL 数据库 ...；应用进程启动方式 ...",
+    placeholder: "一次写全即可：SSH 测试机（主机/端口/用户）、Web 可测地址与页面入口、数据库（类型/地址/库名/客户端或 JDBC）、部署应用与进程启动/日志、业务启动步骤、禁止事项……",
   }));
   envForm.appendChild(taField);
   const envActions = h("div", "cl-empty-actions");
-  envActions.appendChild(miniBtn("✦ 规范化预览", async () => {
+  envActions.appendChild(miniBtn("✦ 整理并检查", async () => {
     const text = $("envEditText").value.trim();
     if (!text) { toast("先输入自然语言环境说明", ""); return; }
-    $("envEditHint").textContent = "规范化中…";
+    $("envEditHint").textContent = "整理中…";
     try {
       const r = await api("/api/environments/normalize", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, env_id: $("envEditId").value.trim(), name: $("envEditName").value.trim() }),
+        body: JSON.stringify({
+          text,
+          env_id: $("envEditId").value.trim(),
+          name: $("envEditName").value.trim(),
+          ...envMetaPayload(),
+        }),
       });
       $("envEditText").value = r.content || "";
-      $("envEditHint").textContent = r.ai_normalized ? "已由 Agent 规范化，可继续编辑后保存" : "Agent 不可用，已最小规范化（未编造连接信息）";
-    } catch (err) { $("envEditHint").textContent = "规范化失败：" + err.message; }
-  }, "用内置环境规范把自然语言补全为标准 Markdown"));
+      const how = r.ai_normalized ? "AI 已整理" : "Agent 不可用，已最小规范化（未编造连接信息）";
+      const gaps = (r.hints || []).length ? ` · 可能缺：${r.hints.join("；")}` : " · 常见连接信息未发现缺口";
+      $("envEditHint").textContent = how + gaps + " · 可直接保存，也可修改后再点一次";
+    } catch (err) { $("envEditHint").textContent = "整理失败：" + err.message; }
+  }, "一次完成：AI 整理正文 + 按所选服务检查常见连接信息缺口（不阻塞保存）"));
   envActions.appendChild(miniBtn("保存环境", async () => {
     const id = $("envEditId").value.trim();
     if (!id) { toast("请填写环境 id", ""); return; }
     try {
       const r = await api("/api/environments", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, content: $("envEditText").value.trim(), name: $("envEditName").value.trim() }),
+        body: JSON.stringify({
+          id,
+          content: $("envEditText").value.trim(),
+          name: $("envEditName").value.trim(),
+          ...envMetaPayload(),
+        }),
       });
       toast("环境已保存", `${r.name} · ${r.id}`);
       await loadEnvManager();
     } catch (err) { toast("保存失败", err.message, "err"); }
-  }, "保存到全局环境文档库"));
+  }, "保存到全局环境文档库（未整理的自然语言会自动规范化）"));
   envForm.appendChild(envActions);
   envForm.appendChild(Object.assign(h("span", "cl-hint"), { id: "envEditHint" }));
   wrap.appendChild(envForm);

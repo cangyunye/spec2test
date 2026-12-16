@@ -330,6 +330,10 @@ class EnvironmentNormalizeBody(BaseModel):
     text: str = ""
     env_id: str = ""
     name: str = ""
+    kind: str = ""
+    platforms: list[str] = []
+    services: list[str] = []
+    apps: list[str] = []
 
 
 class EnvironmentSaveBody(BaseModel):
@@ -337,6 +341,10 @@ class EnvironmentSaveBody(BaseModel):
     content: str = ""
     text: str = ""
     name: str = ""
+    kind: str = ""
+    platforms: list[str] = []
+    services: list[str] = []
+    apps: list[str] = []
 
 
 class RepoBody(BaseModel):
@@ -392,29 +400,60 @@ def api_get_environment(env_id: str, project_root: str = "") -> dict[str, Any]:
 
 @app.post("/api/environments/normalize")
 async def api_normalize_environment(body: EnvironmentNormalizeBody) -> dict[str, Any]:
-    from devflow.environments import normalize_environment_text
+    from devflow.environments import normalize_environment_doc
 
-    content, ai_norm = await normalize_environment_text(body.text, env_id=body.env_id, name=body.name)
-    return {"content": content, "ai_normalized": ai_norm}
+    return await normalize_environment_doc(
+        body.text,
+        env_id=body.env_id,
+        name=body.name,
+        kind=body.kind,
+        platforms=body.platforms,
+        services=body.services,
+        apps=body.apps,
+    )
 
 
 @app.post("/api/environments")
 async def api_save_environment(body: EnvironmentSaveBody) -> dict[str, Any]:
-    from devflow.environments import normalize_environment_text, save_environment
+    from devflow.environments import (
+        missing_info_hints,
+        normalize_environment_doc,
+        save_environment,
+    )
 
     content = str(body.content or "").strip()
     text = str(body.text or "").strip()
+    override = {
+        "name": body.name, "kind": body.kind,
+        "platforms": body.platforms, "services": body.services, "apps": body.apps,
+    }
     ai_norm = False
+    hints: list[str] = []
     if not content and text:
-        content, ai_norm = await normalize_environment_text(text, env_id=body.id, name=body.name)
+        norm = await normalize_environment_doc(
+            text, env_id=body.id, name=body.name, kind=body.kind,
+            platforms=body.platforms, services=body.services, apps=body.apps,
+        )
+        content, ai_norm, hints = norm["content"], norm["ai_normalized"], norm["hints"]
     elif content and not content.lstrip().startswith("---"):
         # 用户直接保存自然语言正文：自动规范化补头部
-        content, ai_norm = await normalize_environment_text(content, env_id=body.id, name=body.name)
+        norm = await normalize_environment_doc(
+            content, env_id=body.id, name=body.name, kind=body.kind,
+            platforms=body.platforms, services=body.services, apps=body.apps,
+        )
+        content, ai_norm, hints = norm["content"], norm["ai_normalized"], norm["hints"]
     try:
-        rec = save_environment(body.id, content, name=body.name)
+        rec = save_environment(body.id, content, name=body.name, meta_override=override)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    return {**rec, "ai_normalized": ai_norm}
+    if not hints:
+        hints = missing_info_hints(
+            {"name": rec.get("name"), "kind": rec.get("kind"),
+             "platforms": rec.get("platforms"), "services": rec.get("services"),
+             "apps": rec.get("apps")},
+            rec.get("body", ""),
+        )
+    return {**rec, "ai_normalized": ai_norm, "hints": hints}
 
 
 @app.delete("/api/environments/{env_id}")

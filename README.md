@@ -73,7 +73,7 @@ LLM 与执行层都走 Agent 会话。Agent 不可用时 Mock 演示兜底；纯
 ## 部署环境文档与代码仓库（全局库 + 需求绑定）
 
 - **环境文档库**（`DEVFLOW_ENVIRONMENTS_ROOT` > `<project_root>/.environments` > 全局 `data/environments/*.md`）：每个环境一份 Markdown，头部 YAML 只说明大概是什么（`name / kind(test|dev|shared) / platforms / services / apps`），正文用自然语言写服务连接（Windows/Linux SSH、可测试的 Web 地址、数据库原生客户端/JDBC 等）、应用与进程启动指引、业务启动指引、注意事项——类似 `AGENTS.md` 的主索引。Agent 按本机有无 ssh/数据库客户端/浏览器尝试连接，连不上记录原因并继续，不阻断流程。环境文档里不写代码仓库与分支。
-- **内置环境规范化技能**（`devflow/skills/environment-normalize.md`）：用户只需粘贴自然语言，Web「🌐 环境 / 环境/代码源」抽屉调用 `POST /api/environments/normalize` 补全标准头部+分节正文，预览可改后保存；Agent 不可用时做最小包裹，不编造连接信息。
+- **内置环境规范化技能**（`devflow/skills/environment-normalize.md`）：Web「🌐 环境 / 环境/代码源」抽屉用**最小表单**（id / name / kind + 可选的 platforms / services / apps 标签）加一个自然语言正文框；点「✦ 整理并检查」一次调用 `POST /api/environments/normalize` 补全标准头部+分节正文，并返回 2~4 条常见缺口提示（如选了 ssh 但没主机地址、选了 web 但没 URL，不阻塞保存）；预览可改后保存。Agent 不可用时做最小包裹，不编造连接信息。
 - **独立代码仓库库**（`DEVFLOW_REPOS_ROOT` > `<project_root>/.repos` > 全局 `data/repos/*.md`）：一份仓库只描述 `name / local_path / git_url / apps` 与说明，不绑定环境、不写分支；一个环境可部署多个应用，所以一个需求可启用多个仓库。
 - **需求/会话绑定**：在 Web「⚙ 运行配置」选择 1 个环境 + 0..N 个代码仓库（每仓 `source=local|git` + **显式 branch**；也可 `POST /api/sessions/{tid}/environment` 更新）：
   - `git` 源 branch 必填，拉取到 `data/code_sources/` 只读缓存；

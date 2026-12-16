@@ -239,3 +239,60 @@ def test_web_env_repo_apis_and_session_binding(tmp_path):
         assert client.post("/api/repos", json={"id": "../evil", "local_path": str(repo_dir)}).status_code == 400
         assert client.delete("/api/repos/order-web").status_code == 200
         assert client.delete("/api/repos/order-web").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_normalize_doc_form_overrides_and_one_shot_hints(monkeypatch):
+    async def fake_invoke_text(system_prompt, user_prompt, **kw):
+        return (
+            "---\nname: AI 猜测名\nkind: test\nplatforms: [windows]\nservices: [web]\napps: []\n---\n\n"
+            "# 环境说明\n\nWeb 地址 http://192.168.1.20:8080/order\n"
+        )
+
+    monkeypatch.setattr("devflow.llm_client.invoke_text", fake_invoke_text)
+    out = await environments.normalize_environment_doc(
+        "Windows 测试机，用 ssh 连；Web 地址 http://192.168.1.20:8080/order",
+        env_id="qa-win",
+        name="表单显式名称",
+        kind="dev",
+        platforms=["linux"],
+        services=["ssh", "web"],
+        apps=["order-web"],
+    )
+    content = out["content"]
+    # 表单显式头部优先于 AI 推断
+    assert "name: 表单显式名称" in content
+    assert "kind: dev" in content
+    assert "linux" in content and "windows" not in content.split("---")[1]
+    assert "ssh" in content.split("---")[1] and "web" in content.split("---")[1]
+    assert out["ai_normalized"] is True
+    # 缺口提示：选了 ssh 但正文没主机地址 / 选了 apps 但没启动指引；不阻塞
+    assert any("SSH" in h for h in out["hints"])
+    assert any("应用与进程" in h for h in out["hints"])
+    assert len(out["hints"]) <= 4
+
+
+def test_web_normalize_returns_hints_and_save_merges_form_meta(tmp_path):
+    with TestClient(app) as client:
+        r = client.post("/api/environments/normalize", json={
+            "text": "只有一段没说地址的描述", "env_id": "x1", "name": "名称",
+            "kind": "test", "platforms": ["windows"], "services": ["ssh", "web"],
+            "apps": ["order-api"],
+        })
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["content"].startswith("---\n")
+        assert "name: 名称" in body["content"]
+        assert any("SSH" in h for h in body["hints"])
+        assert any("Web" in h for h in body["hints"])
+
+        # 保存时显式表单头部覆盖内容头（用户改了表单但还没重新整理也能生效）
+        s = client.post("/api/environments", json={
+            "id": "x1", "name": "名称2", "kind": "dev",
+            "platforms": ["linux"], "services": ["database"], "apps": [],
+            "content": body["content"],
+        })
+        assert s.status_code == 200, s.text
+        rec = s.json()
+        assert rec["name"] == "名称2" and rec["kind"] == "dev"
+        assert rec["platforms"] == ["linux"] and rec["services"] == ["database"]
