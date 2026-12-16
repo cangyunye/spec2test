@@ -216,6 +216,9 @@ class GlobalState(TypedDict, total=False):
     checklist_route: Optional[dict[str, Any]]   # 清单路由结果 {root, candidates, status?, business_count?, decision?, selected?}
     checklist_context: Optional[dict[str, Any]]  # 自动加载的清单 {root, checklists: [{rel_dir, name, content}]}，注入测试设计
     checklist_routed: bool                   # 本会话已做过路由（用例回炉重生成时不重复匹配）
+    checklist_selected: list[str]            # 新建任务时用户显式选择的业务类型 rel_dir（空 = AI 自动路由）
+    runbook_route: Optional[dict[str, Any]]  # 业务线路 runbook 路由/新鲜度结果 {root, env_id, runbooks:[{rel_dir,status,diffs,...}]}
+    runbook_context: Optional[dict[str, Any]]  # fresh 且可注入的 runbook {root, runbooks:[{rel_dir, content}]}
     adopted_cases: Optional[list[str]]       # 用户在测试卡勾选采纳的用例（采纳 = 评审通过）；None = 未做采纳
     manual_cases: list[dict[str, Any]]       # 评审期人工补录的用例镜像（origin=manual）：AI 重出用例重编编号后据此重新追加
     distill_dismissed: bool                  # 用户对「沉淀建议卡」点了暂不（本会话不再提示）

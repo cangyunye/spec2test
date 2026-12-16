@@ -50,6 +50,8 @@ _CSV_HEADER_MAP = {
     "数据要求": "data_requirement",
     "设计依据": "rationale", "依据": "rationale",
     "来源": "origin",
+    # 用例库导出附带的来源（复合唯一键 thread_id + case_id 的一半）：重新导入时覆盖原来源
+    "thread_id": "thread_id", "来源会话": "thread_id",
     # 英文 key（自行拼表 / JSON 风格表头也能回灌）
     "case_id": "case_id", "tier": "tier", "priority": "priority",
     "case_type": "case_type", "title": "title", "target": "target",
@@ -270,8 +272,10 @@ def import_cases_file(
     thread_label: str | None = None,
     root: Path | None = None,
 ) -> dict[str, Any]:
-    """外部用例文件整体登记为新来源：.csv = CaseCraft 导出格式，.json = 用例数组或 test_report。
+    """外部用例文件登记入库：.csv = CaseCraft 导出格式，.json = 用例数组或 test_report。
 
+    记录带 thread_id 时回到原来源按 (thread_id, case_id) 覆盖更新（用例库导出的
+    CSV/JSON 可直接改完回灌）；无 thread_id 的行整体登记为 thread_label / imported-<文件名>。
     缺编号的用例自动补 IMP-{序号}；返回 {"thread_id", "registered", "total_in_file"}。
     """
     p = Path(path)
@@ -284,11 +288,18 @@ def import_cases_file(
         raise ValueError(f"不支持的格式 {suffix}（仅 .csv / .json）")
 
     label = (thread_label or "").strip() or f"imported-{p.stem}"
-    ids = [str(c.get("case_id") or "") for c in cases if c.get("case_id")]
-    reg = register_cases(label, cases, ids, root=root)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for c in cases:
+        rec = dict(c)
+        tid = str(rec.pop("thread_id", "") or "").strip() or label
+        groups.setdefault(tid, []).append(rec)
+    registered = 0
+    for tid, group in groups.items():
+        ids = [str(c.get("case_id") or "") for c in group if c.get("case_id")]
+        registered += register_cases(tid, group, ids, root=root)["registered"]
     return {
-        "thread_id": label,
-        "registered": reg["registered"],
+        "thread_id": next(iter(groups)) if len(groups) == 1 else label,
+        "registered": registered,
         "total_in_file": len(cases),
     }
 

@@ -160,6 +160,21 @@
 
       <footer class="composer" id="composer">
         <div id="cfgChips" class="cfg-chips hidden"></div>
+        <div id="newTaskSetup" class="newtask-setup">
+          <div class="nts-field">
+            <label for="fEnvironment">部署环境</label>
+            <select id="fEnvironment" title="全局环境文档库中的部署环境（在顶栏「🌐 环境」中管理）">
+              <option value="">不选择（沿用下方本地执行档案）</option>
+            </select>
+          </div>
+          <div class="nts-field">
+            <label for="fBusiness">业务类型</label>
+            <select id="fBusiness" title="从清单库选择业务类型，直接加载其检查清单指导用例设计；不选则由 AI 按需求自动判断">
+              <option value="">自动判断（AI 按需求路由清单）</option>
+            </select>
+          </div>
+          <span id="newTaskSetupHint" class="nts-hint">新建任务前置选择 · 仅创建时生效</span>
+        </div>
         <div class="composer-meta">
           <span id="composerHint">输入需求，回车开始</span>
           <span id="composerTimer" class="mono"></span>
@@ -246,13 +261,7 @@
               </select>
             </div>
           </div>
-          <div class="cfg-subhead">部署环境与代码源 <span class="label-hint">环境文档类比 AGENTS.md（连接/启动指引）；按需求选一个环境 + 代码仓库（分支必须明确）</span></div>
-          <div class="field">
-            <label for="fEnvironment">部署环境</label>
-            <select id="fEnvironment" title="全局环境文档库中的部署环境（在顶栏「🌐 环境」中管理）">
-              <option value="">不选择（沿用下方本地执行档案）</option>
-            </select>
-          </div>
+          <div class="cfg-subhead">代码源 <span class="label-hint">按需求选代码仓库（分支必须明确）；部署环境见上方「新建任务前置选择」</span></div>
           <div class="field">
             <label>代码仓库 <span class="label-hint">可多选；git 源与本地 Git 仓必须填显式分支</span></label>
             <div id="envRepoRows" class="env-repo-rows"></div>
@@ -402,6 +411,28 @@
   </div>
 </div>
 
+<!-- ── 沉淀业务线路模态 ───────────────────────────── -->
+<div id="runbookModal" class="gate-overlay hidden" role="dialog" aria-modal="true">
+  <div class="gate-panel distill-panel">
+    <header class="gate-head">
+      <span class="gate-tag mono">ASSET · 业务线路</span>
+      <div class="gate-head-text">
+        <h3>沉淀业务线路（setup / operation / teardown）</h3>
+        <p class="mono">仅基于本会话真实执行；新步骤一律未验证，teardown 仅人工验证后才注入</p>
+      </div>
+    </header>
+    <div class="gate-body" id="runbookBody"></div>
+    <footer class="gate-foot">
+      <span id="runbookHint" class="mono distill-hint"></span>
+      <span class="spacer"></span>
+      <button id="btnRunbookCancel" class="btn ghost">取消</button>
+      <button id="btnRunbookBack" class="btn ghost hidden">← 返回调整</button>
+      <button id="btnRunbookGen" class="btn primary">✦ 归纳预览</button>
+      <button id="btnRunbookCommit" class="btn primary hidden">✓ 确认写入 runbook</button>
+    </footer>
+  </div>
+</div>
+
 <!-- ── 清单详情阅读模态（TC-CHECKLIST 抽屉里点标题打开）── -->
 <div id="libraryModal" class="gate-overlay lib-reader-overlay hidden" role="dialog" aria-modal="true">
   <div class="gate-panel distill-panel">
@@ -467,8 +498,13 @@
     <b>✎ 交付文档</b>
     <span class="lib-drawer-sub">SUMMARY / SPEC / CASES / TASKS</span>
     <span class="spacer"></span>
-    <button id="btnDocDownload" class="mini-btn" type="button" title="下载当前文档（Markdown）">↓ 下载</button>
-    <button id="btnDocDrawerClose" class="icon-btn" title="关闭（Esc）">×</button>
+    <button id="btnDocFullscreen" class="icon-btn doc-icon-btn" type="button" title="全屏查看" aria-label="全屏查看">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5"/></svg>
+    </button>
+    <button id="btnDocDownload" class="icon-btn doc-icon-btn" type="button" title="下载当前文档（Markdown）" aria-label="下载当前文档">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0L7.5 10.5M12 15l4.5-4.5M4 20h16"/></svg>
+    </button>
+    <button id="btnDocDrawerClose" class="icon-btn" title="关闭（Esc）" aria-label="关闭">×</button>
   </header>
   <div class="lib-drawer-tools">
     <div id="docTabs" class="lib-tabs"></div>

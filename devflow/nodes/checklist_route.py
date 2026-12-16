@@ -17,9 +17,16 @@ from ..checklist.library import (
     load_checklists,
     resolve_root,
     scan_business_types,
+    validate_rel_dir,
 )
 from ..checklist.routing import match_businesses, summarize_requirement
+from ..runbook import collect_runbooks
 from ..state import GlobalState
+
+
+def _runbook_patch(root: Path, rel_dirs: list[str], state: GlobalState) -> dict[str, Any]:
+    route, ctx = collect_runbooks(state, root, rel_dirs)
+    return {"runbook_route": route, "runbook_context": ctx}
 
 
 async def _match_async(state: GlobalState) -> dict[str, Any]:
@@ -57,9 +64,37 @@ def _suggested(candidates: list[dict[str, Any]]) -> list[str]:
 
 
 def checklist_route_match(state: GlobalState) -> dict[str, Any]:
-    """匹配业务清单并直接注入建议清单（回炉重生成由 checklist_routed 放行）。"""
+    """匹配业务清单并直接注入建议清单（回炉重生成由 checklist_routed 放行）。
+
+    新建任务时显式选择了业务类型 → 跳过 LLM 路由，直接加载所选业务清单；
+    未选择则沿用 AI 按需求自动匹配（允许无匹配 = 自主判断用例点）。
+    """
     if state.get("checklist_routed"):
         return {}
+    req = state.get("requirement") or {}
+    root = resolve_root(str(req.get("project_root") or ""))
+    picked = [
+        rel for raw in (state.get("checklist_selected") or [])
+        if (rel := validate_rel_dir(str(raw)))
+    ]
+    if picked:
+        loaded = load_checklists(root, picked)
+        loaded_rels = [str(c["rel_dir"]) for c in loaded]
+        return {
+            "checklist_routed": True,
+            "checklist_route": {
+                "root": str(root),
+                "candidates": [],
+                "status": "manual" if loaded else "no_checklist",
+                "business_count": len(scan_business_types(root)),
+                "decision": "confirm" if loaded else "skip",
+                "selected": loaded_rels,
+            },
+            "checklist_context": (
+                {"root": str(root), "checklists": loaded} if loaded else None
+            ),
+            **_runbook_patch(root, picked, state),
+        }
     route = asyncio.run(_match_async(state))["checklist_route"]
     selected = _suggested(route["candidates"])
     loaded = load_checklists(Path(str(route.get("root") or "")), selected) if selected else []
@@ -73,6 +108,7 @@ def checklist_route_match(state: GlobalState) -> dict[str, Any]:
         "checklist_context": (
             {"root": route.get("root", ""), "checklists": loaded} if loaded else None
         ),
+        **_runbook_patch(Path(str(route.get("root") or "")), selected, state),
     }
 
 

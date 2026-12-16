@@ -144,6 +144,36 @@ def test_import_json_list_and_test_report_shape(tmp_path):
         cl.import_cases_file(bad, root=root)
 
 
+def test_import_library_export_overwrites_by_thread_and_case_id(tmp_path):
+    """用例库导出带回 thread_id：按 (thread_id, case_id) 覆盖原来源，保留未导出条目。"""
+    root = tmp_path / "lib"
+    cl.register_cases("w-a", [_case("TC-001", title="旧标题"), _case("TC-002", title="保留")],
+                      ["TC-001", "TC-002"], root=root)
+    cl.register_cases("w-b", [_case("TC-001", title="B 旧")], ["TC-001"], root=root)
+
+    csv_text = _csv_text().splitlines()[0] + ",thread_id\r\n"
+    csv_text += "TC-001,功能,P0,正向,新标题,refund,已支付订单,发起退款,已退款,,主流程,AI,w-a\r\n"
+    p = tmp_path / "lib-export.csv"
+    p.write_text(csv_text, encoding="utf-8")
+    out = cl.import_cases_file(p, root=root)
+    assert out == {"thread_id": "w-a", "registered": 1, "total_in_file": 1}
+    recs_a = {r["case_id"]: r for r in cl.load_thread("w-a", root=root)}
+    assert recs_a["TC-001"]["title"] == "新标题"
+    assert recs_a["TC-002"]["title"] == "保留"
+    assert cl.load_thread("w-b", root=root)[0]["title"] == "B 旧"  # 别的来源不串改
+
+    # JSON 可同时覆盖多个来源；新编号追加进原来源
+    p2 = tmp_path / "lib-export.json"
+    p2.write_text(json.dumps([
+        _case("TC-001", title="A 新", thread_id="w-a"),
+        _case("TC-002", title="B 新", thread_id="w-b"),
+    ], ensure_ascii=False), encoding="utf-8")
+    cl.import_cases_file(p2, root=root)
+    assert cl.load_thread("w-a", root=root)[0]["title"] == "A 新"
+    b = {r["case_id"]: r["title"] for r in cl.load_thread("w-b", root=root)}
+    assert b == {"TC-001": "B 旧", "TC-002": "B 新"}
+
+
 def test_iter_threads_orders_by_recent_and_stats(tmp_path):
     root = tmp_path / "lib"
     cl.register_cases("w-old", [_case("TC-001")], ["TC-001"], root=root,

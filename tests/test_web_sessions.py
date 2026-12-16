@@ -86,6 +86,36 @@ def test_list_sessions_exposes_workbench_fields():
             conn.commit()
 
 
+def test_create_session_persists_checklist_business_and_rejects_bad_path():
+    from fastapi.testclient import TestClient
+
+    from web.server import app
+
+    tid = f"w-wfbiz-{__import__('uuid').uuid4().hex[:8]}"
+    c = TestClient(app)
+    try:
+        r = c.post("/api/sessions", json={
+            "thread_id": tid, "artifacts_auto": False,
+            "checklist_businesses": ["payment/refund", "payment/refund"],
+        })
+        assert r.status_code == 200, r.text
+        vals = c.get(f"/api/sessions/{tid}").json()["values"]
+        assert vals["checklist_selected"] == ["payment/refund"]
+        bad = c.post("/api/sessions", json={
+            "thread_id": f"{tid}-bad", "checklist_businesses": ["../evil"],
+        })
+        assert bad.status_code == 400
+    finally:
+        c.close()
+        from devflow.orchestrator import _get_sqlite_conn, checkpoint_lock
+
+        with checkpoint_lock():
+            conn = _get_sqlite_conn()
+            conn.execute("DELETE FROM checkpoints WHERE thread_id = ?", (tid,))
+            conn.execute("DELETE FROM writes WHERE thread_id = ?", (tid,))
+            conn.commit()
+
+
 def test_library_node_api_found_and_404(tmp_path):
     from fastapi.testclient import TestClient
 

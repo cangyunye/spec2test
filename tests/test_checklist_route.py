@@ -84,6 +84,33 @@ class TestMatchNode:
         assert route["business_count"] == 0
         assert route["candidates"] == []
 
+    def test_explicit_selection_skips_llm_and_loads_picked(self, lib, monkeypatch):
+        """新建任务显式选业务类型：不调 LLM 路由，直接加载所选业务清单。"""
+
+        def _boom(*a, **k):
+            raise AssertionError("显式选择了业务类型不应再调 LLM 路由")
+
+        monkeypatch.setattr(cr, "match_businesses", _boom)
+        monkeypatch.setattr(cr, "resolve_root", lambda pr="": lib)
+        st = _state(lib) | {"checklist_selected": ["payment/refund"]}
+        out = checklist_route_match(st)
+        route = out["checklist_route"]
+        assert out["checklist_routed"] is True
+        assert route["status"] == "manual"
+        assert route["decision"] == "confirm"
+        assert route["selected"] == ["payment/refund"]
+        ctx = out["checklist_context"]
+        assert ctx and [c["rel_dir"] for c in ctx["checklists"]] == ["payment/refund"]
+
+    def test_explicit_selection_without_checklist_skips_injection(self, lib, monkeypatch):
+        monkeypatch.setattr(cr, "match_businesses", lambda *a, **k: None)
+        monkeypatch.setattr(cr, "resolve_root", lambda pr="": lib)
+        st = _state(lib) | {"checklist_selected": ["payment/missing"]}
+        out = checklist_route_match(st)
+        assert out["checklist_route"]["status"] == "no_checklist"
+        assert out["checklist_route"]["decision"] == "skip"
+        assert out["checklist_context"] is None
+
     def test_already_routed_passthrough(self, lib, monkeypatch):
         """回炉重生成路径：checklist_routed=True 时零开销放行（不调 LLM）。"""
 

@@ -1227,8 +1227,31 @@ function openCaseDetail(caseId) {
   if (!raw) return;
   const c = normCase(raw);
   detailCase = c;
+  $("btnCaseDetailDelete").classList.remove("hidden");
+  $("btnCaseDetailAdopt").classList.remove("hidden");
   $("caseDetailTitle").textContent = c.title || caseId;
   $("caseDetailSub").textContent = `${c.case_id}${c.origin === "manual" ? " · 人工补录" : ""}`;
+  renderCaseDetailBody(c);
+  syncCaseDetailAdopt();
+  $("caseDetailHint").textContent = "";
+  $("caseDetailModal").classList.remove("hidden");
+}
+
+/* 用例库行点击：只读详情（无会话上下文，不显示采纳/删除） */
+function openLibraryCaseDetail(raw) {
+  const c = normCase(raw);
+  detailCase = null;
+  $("btnCaseDetailDelete").classList.add("hidden");
+  $("btnCaseDetailAdopt").classList.add("hidden");
+  $("caseDetailTitle").textContent = c.title || c.case_id || "用例详情";
+  $("caseDetailSub").textContent = `${c.case_id || "—"} · 来源 ${raw.thread_id || "—"}`
+    + (c.origin === "manual" ? " · 人工" : "");
+  renderCaseDetailBody(c);
+  $("caseDetailHint").textContent = "";
+  $("caseDetailModal").classList.remove("hidden");
+}
+
+function renderCaseDetailBody(c) {
   const body = $("caseDetailBody");
   body.innerHTML = "";
   const form = h("div", "cd-form");
@@ -1258,9 +1281,6 @@ function openCaseDetail(caseId) {
   if (c.data_requirement) form.appendChild(sec("数据要求", c.data_requirement));
   form.appendChild(sec("设计依据", c.rationale));
   body.appendChild(form);
-  syncCaseDetailAdopt();
-  $("caseDetailHint").textContent = "";
-  $("caseDetailModal").classList.remove("hidden");
 }
 
 function closeCaseDetail() {
@@ -1321,6 +1341,8 @@ function addDistillPrompt(adoptedIds) {
   actions.appendChild(miniBtn("✦ AI 归纳入库", () => { removeDistillPrompt(); openDistill(S.report, n ? adoptedIds : null); },
     n ? "预勾选已采纳的用例，AI 归纳后预览入库" : "AI 归纳全部用例后预览入库"));
   actions.appendChild(miniBtn("✍ 手写清单入库", () => { removeDistillPrompt(); openManualModal(); }, "按库规范手写，AI 规范化后入库"));
+  actions.appendChild(miniBtn("⚙ 沉淀业务线路", () => { removeDistillPrompt(); openRunbookModal(); },
+    "把本次真实执行走通的 setup/operation/teardown 归档为 runbook（预览确认后写入）"));
   actions.appendChild(miniBtn("暂不", async () => {
     removeDistillPrompt();
     try { await api(`/api/sessions/${S.tid}/distill/dismiss`, { method: "POST" }); } catch { /* 忽略：仅影响恢复后是否再提示 */ }
@@ -1336,13 +1358,103 @@ function removeDistillPrompt() {
   S.distillPromptEl = null;
 }
 
-function testToCSV(cases) {
+/* ── 沉淀业务线路（runbook）：验收后基于真实执行归纳，预览确认后写盘 ── */
+async function openRunbookModal() {
+  if (!S.tid) return;
+  const td = await fetchChecklistTree();
+  S.runbook = { preview: null, tree: td.tree, root: td.root, formEl: null, prevEl: null };
+  const body = $("runbookBody");
+  body.innerHTML = "";
+  const form = h("div", "dl-form");
+  form.appendChild(bizSectionEl(td.tree, td.root).bizSec);
+  const prev = h("div");
+  body.append(form, prev);
+  S.runbook.formEl = form;
+  S.runbook.prevEl = prev;
+  runbookShowForm(true);
+  $("runbookModal").classList.remove("hidden");
+}
+
+function closeRunbookModal() {
+  $("runbookModal").classList.add("hidden");
+  S.runbook = null;
+}
+
+function runbookShowForm(form) {
+  const d = S.runbook;
+  d.formEl.classList.toggle("hidden", !form);
+  d.prevEl.classList.toggle("hidden", form);
+  $("btnRunbookGen").classList.toggle("hidden", !form);
+  $("btnRunbookBack").classList.toggle("hidden", form);
+  $("btnRunbookCommit").classList.toggle("hidden", form || !d.preview);
+  $("runbookHint").textContent = "";
+}
+
+async function genRunbook() {
+  const d = S.runbook;
+  const biz = collectBusiness(d.tree, d.formEl);
+  if (biz.err) { $("runbookHint").textContent = biz.err; return; }
+  const btn = $("btnRunbookGen");
+  btn.disabled = true;
+  btn.textContent = "✦ 归纳中…";
+  try {
+    const res = await api(`/api/sessions/${S.tid}/runbook/distill`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rel_dir: biz.business.rel_dir }),
+    });
+    d.preview = res.preview;
+    const el = d.prevEl;
+    el.innerHTML = "";
+    el.appendChild(h("div", "dl-notes", `新步骤 ${res.preview.new_steps} 条、丢弃无证据 ${res.preview.dropped_steps} 条；`
+      + `写入 ${res.preview.rel_dir}/${res.preview.filename}（新步骤均为未验证，可直接编辑注释修正）`));
+    const ta = h("textarea", "dl-input mono");
+    ta.rows = 18;
+    ta.value = res.preview.runbook_md;
+    ta.oninput = () => { d.preview.runbook_md = ta.value; };
+    el.appendChild(ta);
+    runbookShowForm(false);
+  } catch (err) {
+    $("runbookHint").textContent = "归纳失败：" + err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✦ 归纳预览";
+  }
+}
+
+async function commitRunbook() {
+  const d = S.runbook;
+  if (!d?.preview) return;
+  const btn = $("btnRunbookCommit");
+  btn.disabled = true;
+  try {
+    await api(`/api/sessions/${S.tid}/runbook/commit`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rel_dir: d.preview.rel_dir,
+        env_id: d.preview.env_id,
+        runbook_md: d.preview.runbook_md,
+      }),
+    });
+    toast("已写入业务线路", `${d.preview.rel_dir}/${d.preview.filename}（下次同类需求命中时参考）`, null);
+    closeRunbookModal();
+  } catch (err) {
+    $("runbookHint").textContent = "写入失败：" + err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function testToCSV(cases, withThreadId = false) {
   const head = ["标识", "层级", "优先级", "类型", "标题", "所属模块", "前置条件", "步骤", "预期结果", "数据要求", "设计依据", "来源"];
+  if (withThreadId) head.push("thread_id");
   const q = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-  const rows = cases.map((c) =>
-    [c.case_id, TIER_NAME[c.tier] || c.tier, c.priority, c.case_type, c.title, c.target,
-     c.precondition, c.steps, c.expected, c.data_requirement, c.rationale,
-     c.origin === "manual" ? "人工" : "AI"].map(q).join(","));
+  const rows = cases.map((c) => {
+    const vals = [c.case_id, TIER_NAME[c.tier] || c.tier, c.priority, c.case_type, c.title, c.target,
+      c.precondition, c.steps, c.expected, c.data_requirement, c.rationale,
+      c.origin === "manual" ? "人工" : "AI"];
+    if (withThreadId) vals.push(c.thread_id || "");
+    return vals.map(q).join(",");
+  });
   return "\uFEFF" + [head.map(q).join(","), ...rows].join("\r\n");
 }
 
@@ -2057,10 +2169,43 @@ function setLibTab(tab) {
   if (hsub) hsub.textContent = S.lib.tab === "environment" ? "部署环境文档（AGENTS.md 式主索引）· 独立代码仓库配置" : "testcases 检查清单";
 }
 
-/* ── 环境/代码源抽屉管理：部署环境 Markdown + 代码仓库（自然语言规范化） ── */
+/* 环境/代码源抽屉管理：部署环境 Markdown + 代码仓库（自然语言规范化） ── */
+
+const ENV_FORM_FIELD_IDS = [
+  "envEditId", "envEditName", "envEditKind", "envEditPlatforms",
+  "envEditServices", "envEditApps", "envEditText",
+];
+const REPO_FORM_FIELD_IDS = [
+  "repoEditId", "repoEditName", "repoEditLocal", "repoEditGit",
+  "repoEditApps", "repoEditDesc",
+];
+
+/* 刷新列表时保留未保存表单草稿：保存环境不应清掉仓库草稿，反之亦然 */
+function snapshotEnvForm(body) {
+  const snap = {};
+  ENV_FORM_FIELD_IDS.concat(REPO_FORM_FIELD_IDS).forEach((id) => {
+    const el = body.querySelector("#" + id);
+    if (el) snap[id] = el.value;
+  });
+  ["envEditHint", "repoEditHint"].forEach((id) => {
+    const el = body.querySelector("#" + id);
+    if (el) snap[id] = el.textContent;
+  });
+  return snap;
+}
+
+function restoreEnvForm(body, snap) {
+  Object.entries(snap || {}).forEach(([id, val]) => {
+    const el = body.querySelector("#" + id);
+    if (!el) return;
+    if (id.endsWith("Hint")) el.textContent = val;
+    else el.value = val;
+  });
+}
 
 async function loadEnvManager() {
   const body = libBodyEl();
+  const draft = snapshotEnvForm(body);
   body.innerHTML = "";
   body.appendChild(h("div", "cl-empty", "加载中…"));
   try {
@@ -2072,10 +2217,12 @@ async function loadEnvManager() {
     ENV_LIB.repos = repoRes.repos || [];
     libRootTextEl().textContent = `环境库：${envRes.root || "—"} · 仓库库：${repoRes.root || "—"}`;
     renderEnvManager();
+    restoreEnvForm(body, draft);
     loadEnvRepoOptions();
   } catch (err) {
     body.innerHTML = "";
     body.appendChild(h("div", "cl-empty", "加载失败：" + err.message));
+    restoreEnvForm(body, draft);
   }
 }
 
@@ -2411,6 +2558,8 @@ function renderCaseLibList() {
     return;
   }
   let shown = 0;
+  const bar = caseLibDownloadBar();
+  body.appendChild(bar);
   threads.forEach((t) => {
     const cases = (S.lib.cases || []).filter((c) => c.thread_id === t.thread_id && caseLibMatches(c, q));
     if (q && !cases.length) return;
@@ -2418,8 +2567,66 @@ function renderCaseLibList() {
     body.appendChild(caseLibThreadRow(t, cases));
     cases.forEach((c) => body.appendChild(caseLibRow(c)));
   });
-  if (q && !shown) body.appendChild(h("div", "cl-empty", "没有匹配的用例，换个关键词试试。"));
+  if (q && !shown) {
+    bar.remove();
+    body.appendChild(h("div", "cl-empty", "没有匹配的用例，换个关键词试试。"));
+  } else {
+    const boxes = [...bar.parentElement.querySelectorAll(".case-lib-row input[type=checkbox]")];
+    const allCb = bar.querySelector(".case-lib-all-cb");
+    const countEl = bar.querySelector(".case-lib-sel-count");
+    const sync = () => {
+      const n = boxes.filter((b) => b.checked).length;
+      countEl.textContent = `已选 ${n} 条`;
+      allCb.checked = boxes.length > 0 && n === boxes.length;
+      allCb.indeterminate = n > 0 && n < boxes.length;
+    };
+    boxes.forEach((b) => b.addEventListener("change", sync));
+    allCb.onchange = () => { boxes.forEach((b) => { b.checked = allCb.checked; }); sync(); };
+    sync();
+  }
   libRootTextEl().textContent = `用例库：${S.lib.casesRoot || "—"} · ${threads.length} 来源 · ${(S.lib.cases || []).length} 条`;
+}
+
+function caseLibDownloadBar() {
+  const bar = h("div", "case-lib-dlbar");
+  const allWrap = h("label", "case-lib-all");
+  const allCb = h("input", "case-lib-all-cb");
+  allCb.type = "checkbox";
+  allWrap.append(allCb, h("span", null, "全选"));
+  bar.appendChild(allWrap);
+  bar.appendChild(h("span", "cl-hint case-lib-sel-count", "已选 0 条"));
+  bar.appendChild(h("span", "spacer"));
+  bar.appendChild(miniBtn("↓ CSV", () => exportCaseLibrary("csv"), "下载勾选的用例（CSV，含 thread_id，可编辑后重新导入覆盖）"));
+  bar.appendChild(miniBtn("↓ Markdown", () => exportCaseLibrary("md"), "下载勾选的用例（Markdown 阅读版）"));
+  bar.appendChild(miniBtn("↓ JSON", () => exportCaseLibrary("json"), "下载勾选的用例（JSON，保留来源与全部字段，可重新导入覆盖）"));
+  return bar;
+}
+
+function selectedCaseLibraryCases() {
+  const boxes = [...libBodyEl().querySelectorAll(".case-lib-row input[type=checkbox]:checked")];
+  if (!boxes.length) {
+    toast("先勾选用例", "在用例库列表勾选要下载的用例", "err");
+    return null;
+  }
+  const byKey = new Map((S.lib.cases || []).map((c) => [`${c.thread_id}\u0000${c.case_id}`, c]));
+  return boxes.map((b) => byKey.get(`${b.dataset.thread}\u0000${b.dataset.caseId}`)).filter(Boolean);
+}
+
+function exportCaseLibrary(format) {
+  const cases = selectedCaseLibraryCases();
+  if (!cases) return;
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+  if (format === "csv") {
+    download(`casecraft-library-${cases.length}-${stamp}.csv`, testToCSV(cases, true), "text/csv;charset=utf-8");
+    toast("已导出 CSV", `${cases.length} 条（含 thread_id，可重新导入覆盖）`);
+  } else if (format === "json") {
+    download(`casecraft-library-${cases.length}-${stamp}.json`, JSON.stringify(cases, null, 2), "application/json");
+    toast("已导出 JSON", `${cases.length} 条（保留来源与全部字段）`);
+  } else {
+    download(`casecraft-library-${cases.length}-${stamp}.md`, testToMD(cases, null), "text/markdown;charset=utf-8");
+    toast("已导出 Markdown", `${cases.length} 条`);
+  }
 }
 
 function caseLibThreadRow(t, cases) {
@@ -2441,11 +2648,15 @@ function caseLibThreadRow(t, cases) {
 }
 
 function caseLibRow(c) {
-  const row = h("label", "lib-drawer-hit case-row");
+  const row = h("div", "lib-drawer-hit case-row case-lib-row");
+  row.title = "点击查看用例详情";
+  row.onclick = () => openLibraryCaseDetail(c);
   const cb = h("input");
   cb.type = "checkbox";
+  cb.title = "勾选用于沉淀清单";
   cb.dataset.thread = c.thread_id;
   cb.dataset.caseId = c.case_id;
+  cb.onclick = (e) => e.stopPropagation();
   row.appendChild(cb);
   row.appendChild(h("span", "mono", c.case_id));
   row.appendChild(h("span", "prio " + String(c.priority || "P2").toUpperCase(), String(c.priority || "P2").toUpperCase()));
@@ -3661,7 +3872,21 @@ const DOC_FALLBACK_TABS = [
 
 function closeDocDrawer() {
   $("docDrawer").classList.add("hidden");
+  $("docDrawer").classList.remove("fullscreen");
+  $("btnDocFullscreen").classList.remove("on");
+  $("btnDocFullscreen").title = "全屏查看";
+  $("btnDocFullscreen").setAttribute("aria-label", "全屏查看");
   $("docScrim").classList.add("hidden");
+}
+
+function toggleDocFullscreen(force) {
+  const el = $("docDrawer");
+  const on = force !== undefined ? force : !el.classList.contains("fullscreen");
+  el.classList.toggle("fullscreen", on);
+  const btn = $("btnDocFullscreen");
+  btn.classList.toggle("on", on);
+  btn.title = on ? "退出全屏" : "全屏查看";
+  btn.setAttribute("aria-label", on ? "退出全屏" : "全屏查看");
 }
 
 function renderDocTabs(active) {
@@ -4195,6 +4420,8 @@ async function createAndStart(text) {
     const repoBindings = collectEnvRepoBindings();
     if (envId) createBody.environment_id = envId;
     if (repoBindings.length) createBody.code_repos = repoBindings;
+    const biz = $("fBusiness") ? $("fBusiness").value : "";
+    if (biz) createBody.checklist_businesses = [biz];
     const { thread_id } = await api("/api/sessions", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(createBody),
@@ -4237,6 +4464,8 @@ function newSession() {
   S.view = "task";
   setView("task");
   resetCfgForm();  // 新会话不继承上一单的运行配置（需要示例可点「✦ 示例配置」）
+  loadEnvRepoOptions();
+  loadBusinessOptions();
   showEmptyState();
   setStep(0, false);
   updateComposer();
@@ -4325,6 +4554,32 @@ async function loadEnvRepoOptions() {
       if (sel) fillRepoSelect(sel, sel.value);
     });
   }
+}
+
+async function loadBusinessOptions() {
+  const sel = $("fBusiness");
+  if (!sel) return;
+  const cur = sel.value;
+  let tree = [];
+  try {
+    tree = (await api("/api/library")).tree || [];
+  } catch { /* 选项加载失败不阻塞；保留“自动判断” */ }
+  sel.innerHTML = "";
+  sel.appendChild(new Option("自动判断（AI 按需求路由清单）", ""));
+  (tree || []).forEach((biz) => {
+    const opt = new Option(`${biz.rel_dir} · ${biz.name}${biz.has_checklist ? "" : "（无清单）"}`, biz.rel_dir);
+    opt.disabled = !biz.has_checklist;
+    sel.appendChild(opt);
+    (biz.children || []).forEach((sub) => {
+      const subOpt = new Option(`  ↳ ${sub.rel_dir} · ${sub.name}${sub.has_checklist ? "" : "（无清单）"}`, sub.rel_dir);
+      subOpt.disabled = !sub.has_checklist;
+      sel.appendChild(subOpt);
+    });
+  });
+  if (cur && ![...sel.options].some((o) => o.value === cur)) {
+    sel.appendChild(new Option(cur, cur));
+  }
+  sel.value = cur;
 }
 
 /* 测试环境档案（可选）→ --set-env 同款 key=value 列表；禁止事项里提到 PowerShell
@@ -4416,7 +4671,7 @@ function showEmptyState() {
    用户没提到的字段永远保留旧值 → 制图被带偏与输入无关）。示例请点「✦ 示例配置」。 */
 const CFG_DEFAULTS = {
   fRoot: ".", fCtx: "", fIoIn: "", fIoOut: "",
-  fArtifactsAuto: "", fDiagramMode: "", fEnvironment: "",
+  fArtifactsAuto: "", fDiagramMode: "", fEnvironment: "", fBusiness: "",
   fEnvPlatform: "", fEnvAccess: "", fEnvDeploy: "", fEnvEncoding: "", fEnvDbs: "",
   fEnvProhib: "",
 };
@@ -4430,6 +4685,7 @@ function resetCfgForm() {
   $("fArtifactsAuto").value = CFG_DEFAULTS.fArtifactsAuto;
   $("fDiagramMode").value = CFG_DEFAULTS.fDiagramMode;
   $("fEnvironment").value = CFG_DEFAULTS.fEnvironment;
+  $("fBusiness").value = CFG_DEFAULTS.fBusiness;
   if ($("envRepoRows")) $("envRepoRows").innerHTML = "";
   $("fEnvPlatform").value = CFG_DEFAULTS.fEnvPlatform;
   $("fEnvAccess").value = CFG_DEFAULTS.fEnvAccess;
@@ -4472,6 +4728,8 @@ function cfgGroups() {
   };
   const envLabel = selLabel("fEnvironment");
   if (envLabel) groups.push({ key: "environment", label: `环境 ${envLabel}`, clear: () => { $("fEnvironment").value = ""; } });
+  const bizLabel = selLabel("fBusiness");
+  if (bizLabel) groups.push({ key: "business", label: `业务 ${bizLabel}`, clear: () => { $("fBusiness").value = ""; } });
   const repoRows = $("envRepoRows") ? [...$("envRepoRows").querySelectorAll(".env-repo-row")].filter((r) => r.querySelector(".env-repo-sel")?.value) : [];
   if (repoRows.length) groups.push({ key: "codeRepos", label: `代码仓库 ${repoRows.length}`, clear: () => { $("envRepoRows").innerHTML = ""; } });
   const artLabel = selLabel("fArtifactsAuto");
@@ -4522,6 +4780,7 @@ function toggleCfgPop(force) {
 /* ⚙ 仅新会话创建前可开配置；已有会话时置灰（仍可点击以提示原因），chips 一并隐藏 */
 function updateCfgBtn() {
   renderCfgChips();
+  $("newTaskSetup").classList.toggle("hidden", !!S.tid);
   $("btnCfg").setAttribute("aria-disabled", String(!!S.tid));
   if (S.tid) $("btnCfg").classList.remove("on");
 }
@@ -4710,6 +4969,7 @@ function boot() {
   };
   $("btnTaskDocs").onclick = () => openDocDrawer();
   $("btnDocDrawerClose").onclick = closeDocDrawer;
+  $("btnDocFullscreen").onclick = () => toggleDocFullscreen();
   $("docScrim").onclick = closeDocDrawer;
   $("btnDocDownload").onclick = downloadCurrentDoc;
 
@@ -4719,7 +4979,10 @@ function boot() {
   $("btnCfgClear").onclick = () => { resetCfgForm(); };
   $("btnAddEnvRepo").onclick = () => addEnvRepoRow();
   loadEnvRepoOptions();
+  loadBusinessOptions();
   $("cfgPop").addEventListener("input", renderCfgChips);
+  ["fEnvironment", "fBusiness"].forEach((id) =>
+    $(id).addEventListener("change", renderCfgChips));
 
   // 文档导入：按钮 + 拖到输入框
   $("btnDoc").onclick = () => $("fileDoc").click();
@@ -4765,6 +5028,10 @@ function boot() {
   };
   $("btnRevertGo").onclick = submitRevert;
   // 沉淀 Checklist
+  $("btnRunbookCancel").onclick = closeRunbookModal;
+  $("btnRunbookBack").onclick = () => runbookShowForm(true);
+  $("btnRunbookGen").onclick = genRunbook;
+  $("btnRunbookCommit").onclick = commitRunbook;
   $("btnDistillCancel").onclick = closeDistill;
   $("btnDistillGen").onclick = genDistill;
   $("btnDistillBack").onclick = () => distillShowForm(true);

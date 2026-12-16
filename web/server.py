@@ -324,6 +324,7 @@ class CreateSession(BaseModel):
     diagram_mode: str | None = None     # off | mermaid | archify（None=用全局默认）
     environment_id: str = ""     # 全局部署环境文档 id（可选）
     code_repos: list[CodeRepoBindingBody] = []  # 本需求启用的代码仓库（多仓 + 显式分支）
+    checklist_businesses: list[str] = []  # 新建任务显式指定的业务类型 rel_dir（空 = AI 自动路由）
 
 
 class EnvironmentNormalizeBody(BaseModel):
@@ -573,6 +574,18 @@ def create_session(body: CreateSession) -> dict[str, Any]:
         from devflow.testenv import apply_env_assignments
 
         state["env_profile"] = apply_env_assignments(state.get("env_profile"), body.set_env)
+    from devflow.checklist.library import validate_rel_dir
+
+    raw_businesses = getattr(body, "checklist_businesses", None) or []
+    if raw_businesses:
+        picked: list[str] = []
+        for raw in raw_businesses:
+            rel = validate_rel_dir(str(raw))
+            if not rel:
+                raise HTTPException(400, f"checklist_businesses 含非法业务目录: {raw}")
+            if rel not in picked:
+                picked.append(rel)
+        state["checklist_selected"] = picked
     env_id = str(getattr(body, "environment_id", "") or "").strip()
     repo_bindings = getattr(body, "code_repos", None) or []
     if env_id or repo_bindings:
@@ -1428,6 +1441,56 @@ def _commit_checklist_core(
     root = resolve_root(project_root)
     target = write_checklist(root, rel_dir, scenario_md, checklist_md)
     return {"written": [str(target / "scenario.md"), str(target / "checklist.md")], "root": str(root)}
+
+
+class RunbookDistillRequest(BaseModel):
+    rel_dir: str
+    env_id: str = ""
+
+
+class RunbookCommit(BaseModel):
+    rel_dir: str
+    env_id: str
+    runbook_md: str
+
+
+@app.post("/api/sessions/{tid}/runbook/distill")
+async def distill_runbook_api(tid: str, body: RunbookDistillRequest) -> dict[str, Any]:
+    """验收通过且有真实执行记录的会话 → runbook 草稿预览（不落盘，全部步骤 unverified）。"""
+    if not _thread_exists(tid):
+        raise HTTPException(404, f"会话不存在: {tid}")
+    vals = build_graph_with_providers().get_state(_config(thread_id=tid)).values or {}
+    env_id = body.env_id.strip() or str(vals.get("environment_id") or "").strip()
+    if not env_id:
+        raise HTTPException(400, "会话未绑定环境，无法确定 runbook 的环境文件")
+    from devflow.runbook_distill import distill_runbook
+
+    try:
+        return await distill_runbook(vals, tid, body.rel_dir, env_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"业务线路归纳失败：{e}")
+
+
+@app.post("/api/sessions/{tid}/runbook/commit")
+def commit_runbook_api(tid: str, body: RunbookCommit) -> dict[str, Any]:
+    """用户确认后的 runbook 预览落盘（写盘前校验无证据的 thread 步骤直接拒收）。"""
+    if not _thread_exists(tid):
+        raise HTTPException(404, f"会话不存在: {tid}")
+    vals = build_graph_with_providers().get_state(_config(thread_id=tid)).values or {}
+    req = vals.get("requirement") or {}
+    from devflow.checklist.library import resolve_root
+    from devflow.runbook import write_runbook
+
+    root = resolve_root(str(req.get("project_root") or ""))
+    try:
+        path = write_runbook(root, body.rel_dir, body.env_id, body.runbook_md)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"written": [str(path)], "root": str(root)}
 
 
 # ═══════════════════════════════════════════════════════════════════

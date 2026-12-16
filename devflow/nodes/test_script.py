@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from ..config import settings
 from ..llm_client import invoke_json
+from ..runbook import render_runbook_guidance
 from ..schemas import has_project_code
 from ..state import GlobalState
 from ..testenv import (
@@ -287,6 +288,9 @@ async def _generate_async(state: GlobalState) -> dict[str, Any]:
         return {"test_scripts": _skipped(mode, "未提供服务访问地址，无法生成接口自动化脚本")}
 
     guidance = render_env_guidance(profile, preflight=preflight, has_code=True)
+    runbook_guidance = render_runbook_guidance(state)
+    if runbook_guidance:
+        guidance = "\n\n".join(x for x in (guidance, runbook_guidance) if x)
     base_url = (service_endpoints(profile) or [""])[0]
     user_prompt = (
         "# 测试用例（来自用例设计阶段）\n"

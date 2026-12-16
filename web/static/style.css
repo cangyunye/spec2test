@@ -267,8 +267,22 @@ textarea::placeholder, input::placeholder { color: var(--ink-4); }
   color: var(--ink-4);
 }
 
-/* 交付文档预览抽屉：复用 lib-drawer，仅加宽正文区 */
-.doc-drawer { width: min(760px, 96vw); }
+/* 交付文档预览抽屉：复用 lib-drawer，仅加宽正文区（需压在 .lib-drawer 固定宽度之后/同权） */
+.lib-drawer.doc-drawer { width: min(760px, 96vw); transition: width .18s ease; }
+.doc-drawer .lib-drawer-head { gap: 6px; }
+.doc-drawer .lib-drawer-head b { white-space: nowrap; flex-shrink: 0; }
+.doc-drawer .lib-drawer-head .lib-drawer-sub {
+  min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.doc-drawer .lib-drawer-head .icon-btn { flex-shrink: 0; }
+.doc-icon-btn svg {
+  width: 16px; height: 16px; fill: none; stroke: currentColor;
+  stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+}
+.doc-icon-btn.on { border-color: var(--border-2); color: var(--ink); background: var(--surface-2); }
+.lib-drawer.doc-drawer.fullscreen { width: 100vw; max-width: 100vw; border-left: none; }
+.doc-drawer.fullscreen .doc-body { width: 100%; max-width: 1040px; margin: 0 auto; }
+.doc-drawer.fullscreen .lib-drawer-tools { width: 100%; max-width: 1040px; margin: 0 auto; padding-left: 22px; padding-right: 22px; }
 .doc-body {
   padding: 16px 22px 28px; color: var(--ink-2); line-height: 1.75; font-size: 13px;
   gap: 8px;
@@ -749,6 +763,19 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .send.stop { background: var(--err); color: #fff; font-size: 13px; }
 .send.resume { background: var(--ok, #3a9d5c); color: #fff; font-size: 14px; }
 
+/* 新建任务前置选择（环境 / 业务类型，仅无会话时显示） */
+.newtask-setup {
+  max-width: 1200px; margin: 0 auto 8px; display: flex; align-items: center; gap: 10px 16px;
+  flex-wrap: wrap; font-size: 11.5px; color: var(--ink-2);
+}
+.nts-field { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.nts-field label { color: var(--ink-3); white-space: nowrap; }
+.nts-field select {
+  max-width: 280px; height: 28px; border: 1px solid var(--border-2); border-radius: 8px;
+  background: var(--surface); color: var(--ink); padding: 0 8px; font: 11.5px/1 inherit;
+}
+.nts-hint { margin-left: auto; color: var(--ink-4); }
+
 /* 配置 chips（composer 上方） */
 .cfg-chips {
   max-width: 1200px; margin: 0 auto 8px; display: flex; flex-wrap: wrap; gap: 6px;
@@ -1217,6 +1244,15 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .lib-cases-actions { display: flex; gap: 6px; }
 .lib-drawer-body .case-thread { color: var(--ink-3); font-size: 11.5px; }
 .lib-drawer-body .case-row .prio { margin: 0 2px; }
+.case-lib-dlbar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 6px 8px; margin-bottom: 4px; border: 1px solid var(--border); border-radius: 9px;
+  background: var(--surface-2);
+}
+.case-lib-all { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--ink-2); cursor: pointer; }
+.case-lib-all input { accent-color: var(--ink); margin: 0; }
+.case-lib-dlbar .spacer { flex: 1; }
+.case-lib-sel-count { min-width: 58px; }
 
 /* 文本提取用例模板（用例库页签）：输入表单 + 解析结果勾选表格 */
 .case-extract-form { display: flex; flex-direction: column; gap: 8px; }

@@ -28,6 +28,7 @@ from ..resilience import DeadLetter, push_dead_letter
 from ..state import GlobalState
 from ..artifacts_docs import handoff_context
 from ..env_binding import environment_handoff
+from ..runbook import render_runbook_guidance
 from ..testenv import render_env_guidance
 
 logger = logging.getLogger(__name__)
@@ -503,6 +504,9 @@ def make_test_gen_node(providers: Providers | None = None):
             state.get("env_profile"), preflight=state.get("env_preflight"),
             has_code=not requirement_only,
         )
+        runbook_guidance = render_runbook_guidance(state)
+        if runbook_guidance:
+            env_guidance = "\n\n".join(x for x in (env_guidance, runbook_guidance) if x)
         handoff = "\n\n".join(x for x in (
             environment_handoff(state),
             handoff_context(state, ("SPEC.md", "CASES.md")),
