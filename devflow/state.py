@@ -223,6 +223,9 @@ class GlobalState(TypedDict, total=False):
     env_profile: Optional[dict[str, Any]]    # 测试环境档案（平台/连接/部署形态/组件/数据库/变更范围/工具链/禁止事项/编码）；
                                              # 用户事实，跨轮累积、回退不清（同 requirement）
     env_preflight: Optional[dict[str, Any]]  # 最近一次环境预检报告（检查项 + 探测结果 + 缓存指纹）；None = 未跑 / 需重跑
+    environment_id: str                      # 所选全局部署环境 id（环境 Markdown 文档库）
+    environment_doc: str                     # 所选环境文档快照（Markdown：连接/启动指引主索引，注入 Agent）
+    code_repos: list[dict[str, Any]]         # 所选代码仓库绑定/解析结果（多仓：repo_id/source/branch/root/...）
     artifact_dir: str                        # 交付文档目录（默认 artifacts/<thread_id>；spec 自定义 out_dir 时指向它）
     artifacts_auto: bool                     # 是否在阶段推进时自动同步 SUMMARY/SPEC/CASES/TASKS 文档
     diagram_mode: str                        # 交付图示模式：off | mermaid | archify（可选非阻塞）

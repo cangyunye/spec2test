@@ -70,6 +70,17 @@ LLM 与执行层都走 Agent 会话。Agent 不可用时 Mock 演示兜底；纯
 - **服务不被任务锁死**：Web 仅对同一 `thread_id` 加任务锁；后台 run 在独立线程/协程执行，切会话、关浏览器、断 SSE 不中断；`data/runs/<tid>.json` + 启动 `resume_interrupted_runs` 支持重启后从 checkpoint 续跑。
 - **SQLite checkpoint 串行化**：全进程共享单个 `SqliteSaver`（实例自带锁，统一串行化 checkpoint 读写），连接启用 `WAL + busy_timeout=30s`；跨进程共享同一库时写等待而不是立刻 locked。
 
+## 部署环境文档与代码仓库（全局库 + 需求绑定）
+
+- **环境文档库**（`DEVFLOW_ENVIRONMENTS_ROOT` > `<project_root>/.environments` > 全局 `data/environments/*.md`）：每个环境一份 Markdown，头部 YAML 只说明大概是什么（`name / kind(test|dev|shared) / platforms / services / apps`），正文用自然语言写服务连接（Windows/Linux SSH、可测试的 Web 地址、数据库原生客户端/JDBC 等）、应用与进程启动指引、业务启动指引、注意事项——类似 `AGENTS.md` 的主索引。Agent 按本机有无 ssh/数据库客户端/浏览器尝试连接，连不上记录原因并继续，不阻断流程。环境文档里不写代码仓库与分支。
+- **内置环境规范化技能**（`devflow/skills/environment-normalize.md`）：用户只需粘贴自然语言，Web「🌐 环境 / 环境/代码源」抽屉调用 `POST /api/environments/normalize` 补全标准头部+分节正文，预览可改后保存；Agent 不可用时做最小包裹，不编造连接信息。
+- **独立代码仓库库**（`DEVFLOW_REPOS_ROOT` > `<project_root>/.repos` > 全局 `data/repos/*.md`）：一份仓库只描述 `name / local_path / git_url / apps` 与说明，不绑定环境、不写分支；一个环境可部署多个应用，所以一个需求可启用多个仓库。
+- **需求/会话绑定**：在 Web「⚙ 运行配置」选择 1 个环境 + 0..N 个代码仓库（每仓 `source=local|git` + **显式 branch**；也可 `POST /api/sessions/{tid}/environment` 更新）：
+  - `git` 源 branch 必填，拉取到 `data/code_sources/` 只读缓存；
+  - 本地目录是 Git 仓库时 branch 同样必填且必须与实际分支一致（不自动探测/不默认 main）；本地非 Git 目录 branch 留空；
+  - 绑定结果存 `state.environment_id / environment_doc / code_repos`，第一个可用仓库根作为 `requirement.project_root`（其他仓库根加入 Agent 只读范围）；环境文档 + 仓库绑定随代码检索 / 改码 / 测试设计 handoff 注入 Agent。
+- 旧的「本地执行档案与预检」保留为本地脚本生成/执行的兼容内层，与新环境文档库互不覆盖。
+
 ## 交付文档产物（人读 / 回归 / 阶段 handoff）
 
 每个会话默认在 `artifacts/<tid>/` 自动同步四份 Markdown（确定性地由 state 渲染，不额外调 LLM）：
@@ -174,7 +185,7 @@ LLM 与执行层都走 Agent 会话。Agent 不可用时 Mock 演示兜底；纯
 Web 在消息里直接写路径由 Agent 自己读。支持 `.docx / .txt / .md`，不再有目录层、分章切片或
 文档分析器开关（`DOC_*` 已全部删除）。
 
-## 测试环境档案与预检（指导测试）
+## 本地执行档案与预检（自动，兼容保留）
 
 把需求翻成用例不是终点：**解读需求**之后，还得知道「在哪测、怎么操作、动哪些代码、什么不能做」，
 测试才真正可执行。制图之后、代码检索 / 测试设计之前，流程自动立一份**测试环境档案**并做

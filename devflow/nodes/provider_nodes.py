@@ -27,6 +27,7 @@ from ..providers import Providers, get_providers
 from ..resilience import DeadLetter, push_dead_letter
 from ..state import GlobalState
 from ..artifacts_docs import handoff_context
+from ..env_binding import environment_handoff
 from ..testenv import render_env_guidance
 
 logger = logging.getLogger(__name__)
@@ -125,6 +126,9 @@ def make_code_search_node(providers: Providers | None = None):
         # 从需求中组装查询参数
         target_modules = req.get("target_modules") or []
         query_text = _build_search_query(req)
+        env_ctx = environment_handoff(state)
+        if env_ctx:
+            query_text = f"{query_text}\n\n{env_ctx}"
         session = _agent_session_state(state)
         session_id = session.get("session_id")
 
@@ -307,7 +311,10 @@ def make_code_gen_node(providers: Providers | None = None):
             env_guidance=render_env_guidance(
                 state.get("env_profile"), preflight=state.get("env_preflight")
             ),
-            handoff=handoff_context(state, ("SPEC.md", "TASKS.md")),
+            handoff="\n\n".join(x for x in (
+                environment_handoff(state),
+                handoff_context(state, ("SPEC.md", "TASKS.md")),
+            ) if x),
         )
 
         try:
@@ -496,7 +503,10 @@ def make_test_gen_node(providers: Providers | None = None):
             state.get("env_profile"), preflight=state.get("env_preflight"),
             has_code=not requirement_only,
         )
-        handoff = handoff_context(state, ("SPEC.md", "CASES.md"))
+        handoff = "\n\n".join(x for x in (
+            environment_handoff(state),
+            handoff_context(state, ("SPEC.md", "CASES.md")),
+        ) if x)
 
         if features:
             map_reduce = await _run_feature_map_reduce(

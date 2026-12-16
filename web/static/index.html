@@ -30,6 +30,7 @@
 
     <div class="top-actions">
       <button id="btnLibrary" class="chip" title="浏览 TC-CHECKLIST · testcases 检查清单（右侧抽屉）">☰ TC-CHECKLIST</button>
+      <button id="btnEnvironments" class="chip" title="全局部署环境文档与代码仓库配置（自然语言规范化）">🌐 环境</button>
       <button id="btnHealth" class="chip" title="Agent 切换 · 运行配置">
         <span class="dot" id="healthDot"></span><span id="healthText">检测中</span>
       </button>
@@ -148,7 +149,19 @@
               </select>
             </div>
           </div>
-          <div class="cfg-subhead">测试环境 <span class="label-hint">可选；不填也能跑，流程自动预检并生成档案 · 决定自动化模式与编码口径</span></div>
+          <div class="cfg-subhead">部署环境与代码源 <span class="label-hint">环境文档类比 AGENTS.md（连接/启动指引）；按需求选一个环境 + 代码仓库（分支必须明确）</span></div>
+          <div class="field">
+            <label for="fEnvironment">部署环境</label>
+            <select id="fEnvironment" title="全局环境文档库中的部署环境（在顶栏「🌐 环境」中管理）">
+              <option value="">不选择（沿用下方本地执行档案）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>代码仓库 <span class="label-hint">可多选；git 源与本地 Git 仓必须填显式分支</span></label>
+            <div id="envRepoRows" class="env-repo-rows"></div>
+            <button id="btnAddEnvRepo" class="chip-btn" type="button">＋ 添加代码仓库</button>
+          </div>
+          <div class="cfg-subhead">本地执行档案 <span class="label-hint">可选；决定本地自动化脚本生成/执行口径（自动预检）</span></div>
           <div class="field-row">
             <div class="field">
               <label for="fEnvPlatform">目标平台</label>
@@ -323,6 +336,7 @@
     <div class="lib-tabs">
       <button id="libTabChecklist" class="lib-tab active" type="button">清单库</button>
       <button id="libTabCases" class="lib-tab" type="button">用例库</button>
+      <button id="libTabEnv" class="lib-tab" type="button">环境/代码源</button>
       <span class="spacer"></span>
       <span id="libCasesActions" class="hidden">
         <button id="btnLibCaseExtract" class="mini-btn" type="button" title="粘贴/上传自己写的用例，AI 一次性整理成结构化表格，勾选后登记入库或归纳清单">✎ 文本提取</button>

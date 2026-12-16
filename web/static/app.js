@@ -31,6 +31,9 @@ const S = {
          extract: null },  // 文本提取会话：{cases, srcLabel}（/api/case-library/extract 产出的勾选表格）
 };
 
+/* 全局环境文档库 + 代码仓库库（配置弹层 / 右侧「环境/代码源」页签共用） */
+const ENV_LIB = { environments: [], repos: [] };
+
 /* 是否提供项目代码：true=代码模式（检索/生成）；false=仅需求模式（直接出端到端用例） */
 function reqNoCode(req) {
   req = req || {};
@@ -1860,30 +1863,238 @@ function showLibDrawer() {
 
 async function openLibraryDrawer(tab) {
   // onclick 直绑时首个参数是点击事件，只认字符串页签名
-  setLibTab(typeof tab === "string" ? tab : "checklist");
+  const wanted = typeof tab === "string" ? tab : "checklist";
+  setLibTab(wanted);
   showLibDrawer();
-  // 首次（输入为空时）预填库根：会话 project_root > 上次使用 > 留空（全局默认）
-  if (!$("libDrawerRootInput").value.trim()) {
-    const sessionRoot = String((S.req || {}).project_root || "").trim();
-    $("libDrawerMode").value = sessionRoot ? "project_root"
-      : (localStorage.getItem("df-lib-mode") || "project_root");
-    $("libDrawerRootInput").value = sessionRoot || (localStorage.getItem("df-lib-root") || "");
+  if (wanted !== "environment") {
+    // 首次（输入为空时）预填库根：会话 project_root > 上次使用 > 留空（全局默认）
+    if (!$("libDrawerRootInput").value.trim()) {
+      const sessionRoot = String((S.req || {}).project_root || "").trim();
+      $("libDrawerMode").value = sessionRoot ? "project_root"
+        : (localStorage.getItem("df-lib-mode") || "project_root");
+      $("libDrawerRootInput").value = sessionRoot || (localStorage.getItem("df-lib-root") || "");
+    }
+    loadLibDrawerRoots();
   }
-  loadLibDrawerRoots();
   if (S.lib.tab === "cases") await loadCaseLibrary();
+  else if (S.lib.tab === "environment") await loadEnvManager();
   else await loadLibraryDrawer();
 }
 
-/* 页签切换：清单库（按库根浏览 TC-CHECKLIST）↔ 用例库（跨会话登记用例，无库根概念） */
+async function openEnvManager() {
+  setLibTab("environment");
+  showLibDrawer();
+  await loadEnvManager();
+}
+
+/* 页签切换：清单库（TC-CHECKLIST）↔ 用例库 ↔ 环境/代码源（全局环境文档 + 代码仓库） */
 function setLibTab(tab) {
-  S.lib.tab = tab === "cases" ? "cases" : "checklist";
+  S.lib.tab = tab === "cases" ? "cases" : tab === "environment" ? "environment" : "checklist";
   $("libTabChecklist").classList.toggle("active", S.lib.tab === "checklist");
   $("libTabCases").classList.toggle("active", S.lib.tab === "cases");
+  if ($("libTabEnv")) $("libTabEnv").classList.toggle("active", S.lib.tab === "environment");
   $("libCasesActions").classList.toggle("hidden", S.lib.tab !== "cases");
-  $("libRootBar").classList.toggle("hidden", S.lib.tab === "cases");
+  $("libRootBar").classList.toggle("hidden", S.lib.tab !== "checklist");
+  $("libDrawerSearch").classList.toggle("hidden", S.lib.tab !== "checklist" && S.lib.tab !== "cases");
   $("libDrawerSearch").placeholder = S.lib.tab === "cases"
     ? "检索用例标题 / 编号 / 模块…"
     : "检索业务 / 检查点…";
+  const hb = document.querySelector(".lib-drawer-head b");
+  const hsub = document.querySelector(".lib-drawer-sub");
+  if (hb) hb.textContent = S.lib.tab === "environment" ? "🌐 环境与代码源" : "☰ TC-CHECKLIST";
+  if (hsub) hsub.textContent = S.lib.tab === "environment" ? "部署环境文档（AGENTS.md 式主索引）· 独立代码仓库配置" : "testcases 检查清单";
+}
+
+/* ── 环境/代码源抽屉管理：部署环境 Markdown + 代码仓库（自然语言规范化） ── */
+
+async function loadEnvManager() {
+  const body = $("libDrawerBody");
+  body.innerHTML = "";
+  body.appendChild(h("div", "cl-empty", "加载中…"));
+  try {
+    const [envRes, repoRes] = await Promise.all([
+      api("/api/environments"),
+      api("/api/repos"),
+    ]);
+    ENV_LIB.environments = envRes.environments || [];
+    ENV_LIB.repos = repoRes.repos || [];
+    $("libDrawerRoot").textContent = `环境库：${envRes.root || "—"} · 仓库库：${repoRes.root || "—"}`;
+    renderEnvManager();
+    loadEnvRepoOptions();
+  } catch (err) {
+    body.innerHTML = "";
+    body.appendChild(h("div", "cl-empty", "加载失败：" + err.message));
+  }
+}
+
+function renderEnvManager() {
+  const body = $("libDrawerBody");
+  body.innerHTML = "";
+  const wrap = h("div", "envmg");
+
+  // 部署环境文档
+  wrap.appendChild(h("h4", "envmg-title", "部署环境文档（全局）"));
+  wrap.appendChild(h("p", "cl-hint", "环境文档类比 AGENTS.md：自然语言描述 SSH / Web 测试目标 / 数据库 / 进程与业务启动指引；不含代码仓库与分支。可在下方粘贴自然语言，点「规范化」补全标准头部。"));
+  const envList = h("div", "envmg-list");
+  if (!ENV_LIB.environments.length) envList.appendChild(h("div", "cl-empty", "还没有环境文档。"));
+  ENV_LIB.environments.forEach((e) => {
+    const row = h("div", "envmg-row");
+    const info = h("div", "envmg-info");
+    info.appendChild(h("b", null, e.name || e.id));
+    info.appendChild(h("span", "mono", ` ${e.id} · ${e.kind || "shared"}`
+      + (e.platforms?.length ? ` · ${e.platforms.join("/")}` : "")
+      + (e.services?.length ? ` · ${e.services.join("/")}` : "")));
+    row.appendChild(info);
+    row.appendChild(miniBtn("编辑", async () => {
+      try {
+        const rec = await api(`/api/environments/${encodeURIComponent(e.id)}`);
+        $("envEditId").value = rec.id;
+        $("envEditName").value = rec.name || "";
+        $("envEditText").value = rec.raw || "";
+        $("envEditHint").textContent = `已载入 ${rec.id}`;
+      } catch (err) { toast("读取失败", err.message, "err"); }
+    }, "载入到下方编辑"));
+    row.appendChild(miniBtn("删除", async () => {
+      if (!confirm(`删除环境文档 ${e.id}？`)) return;
+      try { await api(`/api/environments/${encodeURIComponent(e.id)}`, { method: "DELETE" });
+        toast("已删除环境", e.id); await loadEnvManager(); } catch (err) { toast("删除失败", err.message, "err"); }
+    }));
+    envList.appendChild(row);
+  });
+  wrap.appendChild(envList);
+  const envForm = h("div", "dl-form envmg-form");
+  const idRow = h("div", "field-row");
+  const idField = h("div", "field");
+  idField.append(h("label", null, "环境 id（文件名）"), Object.assign(h("input", "dl-input mono"), {
+    id: "envEditId", placeholder: "如 qa-win11-order", spellcheck: "false",
+  }));
+  const nameField = h("div", "field");
+  nameField.append(h("label", null, "环境名称"), Object.assign(h("input", "dl-input"), {
+    id: "envEditName", placeholder: "如 订单测试环境（Windows）",
+  }));
+  idRow.append(idField, nameField);
+  envForm.appendChild(idRow);
+  const taField = h("div", "field");
+  taField.append(h("label", null, "自然语言 / 标准 Markdown 内容"), Object.assign(h("textarea", "dl-input"), {
+    id: "envEditText", rows: 9, spellcheck: "false",
+    placeholder: "例：有一台 Windows 测试机 192.168.1.20，ssh 端口 22，用户 tester…… Web 测试地址 http://...；MySQL 数据库 ...；应用进程启动方式 ...",
+  }));
+  envForm.appendChild(taField);
+  const envActions = h("div", "cl-empty-actions");
+  envActions.appendChild(miniBtn("✦ 规范化预览", async () => {
+    const text = $("envEditText").value.trim();
+    if (!text) { toast("先输入自然语言环境说明", ""); return; }
+    $("envEditHint").textContent = "规范化中…";
+    try {
+      const r = await api("/api/environments/normalize", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, env_id: $("envEditId").value.trim(), name: $("envEditName").value.trim() }),
+      });
+      $("envEditText").value = r.content || "";
+      $("envEditHint").textContent = r.ai_normalized ? "已由 Agent 规范化，可继续编辑后保存" : "Agent 不可用，已最小规范化（未编造连接信息）";
+    } catch (err) { $("envEditHint").textContent = "规范化失败：" + err.message; }
+  }, "用内置环境规范把自然语言补全为标准 Markdown"));
+  envActions.appendChild(miniBtn("保存环境", async () => {
+    const id = $("envEditId").value.trim();
+    if (!id) { toast("请填写环境 id", ""); return; }
+    try {
+      const r = await api("/api/environments", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, content: $("envEditText").value.trim(), name: $("envEditName").value.trim() }),
+      });
+      toast("环境已保存", `${r.name} · ${r.id}`);
+      await loadEnvManager();
+    } catch (err) { toast("保存失败", err.message, "err"); }
+  }, "保存到全局环境文档库"));
+  envForm.appendChild(envActions);
+  envForm.appendChild(Object.assign(h("span", "cl-hint"), { id: "envEditHint" }));
+  wrap.appendChild(envForm);
+
+  // 代码仓库
+  wrap.appendChild(h("h2", "envmg-title", "代码仓库配置（独立全局库）"));
+  wrap.appendChild(h("p", "cl-hint", "仓库只描述名称、本地路径 / Git 地址与应用别名；不绑定环境、不写死分支。分支在需求/会话选择仓库时由用户显式指定。"));
+  const repoList = h("div", "envmg-list");
+  if (!ENV_LIB.repos.length) repoList.appendChild(h("div", "cl-empty", "还没有代码仓库配置。"));
+  ENV_LIB.repos.forEach((r) => {
+    const row = h("div", "envmg-row");
+    const info = h("div", "envmg-info");
+    info.appendChild(h("b", null, r.name || r.id));
+    info.appendChild(h("span", "mono", ` ${r.id}`
+      + (r.local_path ? ` · local=${r.local_path}` : "")
+      + (r.git_url ? ` · git=${r.git_url}` : "")
+      + (r.apps?.length ? ` · apps=${r.apps.join(",")}` : "")));
+    row.appendChild(info);
+    row.appendChild(miniBtn("编辑", async () => {
+      try {
+        const rec = await api(`/api/repos/${encodeURIComponent(r.id)}`);
+        $("repoEditId").value = rec.id;
+        $("repoEditName").value = rec.name || "";
+        $("repoEditLocal").value = rec.local_path || "";
+        $("repoEditGit").value = rec.git_url || "";
+        $("repoEditApps").value = (rec.apps || []).join(", ");
+        $("repoEditDesc").value = rec.body || "";
+        $("repoEditHint").textContent = `已载入 ${rec.id}`;
+      } catch (err) { toast("读取失败", err.message, "err"); }
+    }, "载入到下方编辑"));
+    row.appendChild(miniBtn("删除", async () => {
+      if (!confirm(`删除代码仓库配置 ${r.id}？`)) return;
+      try { await api(`/api/repos/${encodeURIComponent(r.id)}`, { method: "DELETE" });
+        toast("已删除仓库", r.id); await loadEnvManager(); } catch (err) { toast("删除失败", err.message, "err"); }
+    }));
+    repoList.appendChild(row);
+  });
+  wrap.appendChild(repoList);
+  const repoForm = h("div", "dl-form envmg-form");
+  const repoRow = h("div", "field-row");
+  const f = (label, id, placeholder, cls) => {
+    const field = h("div", "field");
+    field.append(h("label", null, label), Object.assign(h("input", cls || "dl-input", ""), {
+      id, placeholder, spellcheck: "false",
+    }));
+    return field;
+  };
+  repoRow.append(
+    f("仓库 id", "repoEditId", "如 order-web", "dl-input mono"),
+    f("仓库名称", "repoEditName", "如 订单前端"),
+    f("本地路径 local_path", "repoEditLocal", "如 D:/work/order-web"),
+    f("Git 地址 git_url", "repoEditGit", "如 git@git.example.com:team/order-web.git"),
+  );
+  repoForm.appendChild(repoRow);
+  const appsField = h("div", "field");
+  appsField.append(h("label", null, "应用/进程别名（逗号分隔，可选）"), Object.assign(h("input", "dl-input"), {
+    id: "repoEditApps", placeholder: "如 order-web, 订单前端", spellcheck: "false",
+  }));
+  repoForm.appendChild(appsField);
+  const descField = h("div", "field");
+  descField.append(h("label", null, "仓库说明（Markdown，可选）"), Object.assign(h("textarea", "dl-input"), {
+    id: "repoEditDesc", rows: 3, spellcheck: "false", placeholder: "业务范围、入口提示等",
+  }));
+  repoForm.appendChild(descField);
+  const repoActions = h("div", "cl-empty-actions");
+  repoActions.appendChild(miniBtn("保存仓库", async () => {
+    const id = $("repoEditId").value.trim();
+    if (!id) { toast("请填写仓库 id", ""); return; }
+    try {
+      const r = await api("/api/repos", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          name: $("repoEditName").value.trim(),
+          local_path: $("repoEditLocal").value.trim(),
+          git_url: $("repoEditGit").value.trim(),
+          apps: $("repoEditApps").value.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
+          description: $("repoEditDesc").value.trim(),
+        }),
+      });
+      toast("仓库已保存", `${r.name} · ${r.id}`);
+      await loadEnvManager();
+    } catch (err) { toast("保存失败", err.message, "err"); }
+  }, "保存到全局代码仓库库"));
+  repoForm.appendChild(repoActions);
+  repoForm.appendChild(Object.assign(h("span", "cl-hint"), { id: "repoEditHint" }));
+  wrap.appendChild(repoForm);
+
+  body.appendChild(wrap);
 }
 
 /* 入库提示「查看」直达：按会话库根打开抽屉并定位闪烁到新业务行 */
@@ -3470,6 +3681,10 @@ async function createAndStart(text) {
     if (artVal) createBody.artifacts_auto = artVal === "1";
     const diaVal = $("fDiagramMode") ? $("fDiagramMode").value : "";
     if (diaVal) createBody.diagram_mode = diaVal;
+    const envId = $("fEnvironment") ? $("fEnvironment").value : "";
+    const repoBindings = collectEnvRepoBindings();
+    if (envId) createBody.environment_id = envId;
+    if (repoBindings.length) createBody.code_repos = repoBindings;
     const { thread_id } = await api("/api/sessions", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(createBody),
@@ -3514,6 +3729,87 @@ function newSession() {
   refreshSessions();
   closeSidebar();
   $("chatInput").focus();
+}
+
+/* ── 部署环境 + 代码仓库选择（配置弹层里的绑定区）── */
+
+function fillRepoSelect(sel, selected) {
+  const prev = selected || sel.value || "";
+  sel.innerHTML = "";
+  sel.appendChild(new Option("选择仓库…", ""));
+  (ENV_LIB.repos || []).forEach((r) => {
+    sel.appendChild(new Option(`${r.name || r.id}（${r.id}）`, r.id));
+  });
+  if (prev && ![...sel.options].some((o) => o.value === prev)) {
+    sel.appendChild(new Option(`${prev}（已删除/不存在）`, prev));
+  }
+  sel.value = prev;
+}
+
+function addEnvRepoRow(binding) {
+  const wrap = $("envRepoRows");
+  if (!wrap) return;
+  const b = binding || {};
+  const row = h("div", "env-repo-row");
+  const repoSel = h("select", "dl-select env-repo-sel");
+  fillRepoSelect(repoSel, b.repo_id || "");
+  const srcSel = h("select", "dl-select env-repo-src");
+  ["local", "git"].forEach((s) => srcSel.appendChild(new Option(s, s)));
+  const branchIn = h("input", "dl-input env-repo-branch");
+  branchIn.placeholder = "显式分支（git / 本地 Git 仓必填）";
+  branchIn.value = b.branch || "";
+  const syncDefaultSource = () => {
+    if (row.dataset.sourceTouched) return;
+    const repo = (ENV_LIB.repos || []).find((r) => r.id === repoSel.value);
+    if (repo) srcSel.value = repo.local_path ? "local" : (repo.git_url ? "git" : "local");
+  };
+  srcSel.value = b.source || "local";
+  srcSel.onchange = () => { row.dataset.sourceTouched = "1"; };
+  repoSel.onchange = () => { row.dataset.sourceTouched = ""; syncDefaultSource(); };
+  if (!b.repo_id) syncDefaultSource();
+  row.append(repoSel, srcSel, branchIn, miniBtn("×", () => row.remove(), "移除该仓库"));
+  wrap.appendChild(row);
+}
+
+function collectEnvRepoBindings() {
+  const wrap = $("envRepoRows");
+  if (!wrap) return [];
+  return [...wrap.querySelectorAll(".env-repo-row")].map((row) => ({
+    repo_id: row.querySelector(".env-repo-sel")?.value || "",
+    source: row.querySelector(".env-repo-src")?.value || "local",
+    branch: (row.querySelector(".env-repo-branch")?.value || "").trim(),
+  })).filter((x) => x.repo_id);
+}
+
+async function loadEnvRepoOptions() {
+  try {
+    const [envRes, repoRes] = await Promise.all([
+      api("/api/environments"),
+      api("/api/repos"),
+    ]);
+    ENV_LIB.environments = envRes.environments || [];
+    ENV_LIB.repos = repoRes.repos || [];
+  } catch { /* 配置选项加载失败不阻塞页面 */ }
+  const envSel = $("fEnvironment");
+  if (envSel) {
+    const cur = envSel.value;
+    envSel.innerHTML = "";
+    envSel.appendChild(new Option("不选择（沿用下方本地执行档案）", ""));
+    (ENV_LIB.environments || []).forEach((e) => {
+      envSel.appendChild(new Option(`${e.name || e.id}（${e.id}）`, e.id));
+    });
+    if (cur && ![...envSel.options].some((o) => o.value === cur)) {
+      envSel.appendChild(new Option(`${cur}（已删除/不存在）`, cur));
+    }
+    envSel.value = cur;
+  }
+  const rowsWrap = $("envRepoRows");
+  if (rowsWrap) {
+    rowsWrap.querySelectorAll(".env-repo-row").forEach((row) => {
+      const sel = row.querySelector(".env-repo-sel");
+      if (sel) fillRepoSelect(sel, sel.value);
+    });
+  }
 }
 
 /* 测试环境档案（可选）→ --set-env 同款 key=value 列表；禁止事项里提到 PowerShell
@@ -3605,7 +3901,7 @@ function showEmptyState() {
    用户没提到的字段永远保留旧值 → 制图被带偏与输入无关）。示例请点「✦ 示例配置」。 */
 const CFG_DEFAULTS = {
   fRoot: ".", fCtx: "", fIoIn: "", fIoOut: "",
-  fArtifactsAuto: "", fDiagramMode: "",
+  fArtifactsAuto: "", fDiagramMode: "", fEnvironment: "",
   fEnvPlatform: "", fEnvAccess: "", fEnvDeploy: "", fEnvEncoding: "", fEnvDbs: "",
   fEnvProhib: "",
 };
@@ -3618,6 +3914,8 @@ function resetCfgForm() {
   $("fIoOut").value = CFG_DEFAULTS.fIoOut;
   $("fArtifactsAuto").value = CFG_DEFAULTS.fArtifactsAuto;
   $("fDiagramMode").value = CFG_DEFAULTS.fDiagramMode;
+  $("fEnvironment").value = CFG_DEFAULTS.fEnvironment;
+  if ($("envRepoRows")) $("envRepoRows").innerHTML = "";
   $("fEnvPlatform").value = CFG_DEFAULTS.fEnvPlatform;
   $("fEnvAccess").value = CFG_DEFAULTS.fEnvAccess;
   $("fEnvDeploy").value = CFG_DEFAULTS.fEnvDeploy;
@@ -3633,8 +3931,9 @@ function resetCfgForm() {
 function cfgIsCustom() {
   if ($("fRoot").value.trim() && $("fRoot").value.trim() !== ".") return true;
   if (tagValues($("tagModules")).length || tagValues($("tagEdges")).length || tagValues($("tagAccept")).length) return true;
+  if ($("envRepoRows") && $("envRepoRows").querySelector(".env-repo-row")) return true;
   return Object.keys(CFG_DEFAULTS).some((id) =>
-    id !== "fRoot" && $(id).value.trim() !== CFG_DEFAULTS[id]);
+    id !== "fRoot" && $(id) && $(id).value.trim() !== CFG_DEFAULTS[id]);
 }
 
 function cfgGroups() {
@@ -3656,6 +3955,10 @@ function cfgGroups() {
     const el = $(id), opt = el.selectedOptions && el.selectedOptions[0];
     return el.value && opt ? opt.textContent.trim() : "";
   };
+  const envLabel = selLabel("fEnvironment");
+  if (envLabel) groups.push({ key: "environment", label: `环境 ${envLabel}`, clear: () => { $("fEnvironment").value = ""; } });
+  const repoRows = $("envRepoRows") ? [...$("envRepoRows").querySelectorAll(".env-repo-row")].filter((r) => r.querySelector(".env-repo-sel")?.value) : [];
+  if (repoRows.length) groups.push({ key: "codeRepos", label: `代码仓库 ${repoRows.length}`, clear: () => { $("envRepoRows").innerHTML = ""; } });
   const artLabel = selLabel("fArtifactsAuto");
   if (artLabel) groups.push({ key: "artifactsAuto", label: `交付文档 ${artLabel}`, clear: () => { $("fArtifactsAuto").value = CFG_DEFAULTS.fArtifactsAuto; } });
   const diaLabel = selLabel("fDiagramMode");
@@ -3698,6 +4001,7 @@ function toggleCfgPop(force) {
   const show = force !== undefined ? force : pop.classList.contains("hidden");
   if (show && S.tid) { toast("配置仅在新会话创建时生效", "本会话已按创建时配置运行；点「＋ 新会话」可重新配置"); return; }
   pop.classList.toggle("hidden", !show);
+  if (show) loadEnvRepoOptions();
 }
 
 /* ⚙ 仅新会话创建前可开配置；已有会话时置灰（仍可点击以提示原因），chips 一并隐藏 */
@@ -3880,6 +4184,8 @@ function boot() {
   $("btnCfg").onclick = (e) => { e.stopPropagation(); toggleCfgPop(); };
   $("btnCfgSample").onclick = () => { fillSample(); };
   $("btnCfgClear").onclick = () => { resetCfgForm(); };
+  $("btnAddEnvRepo").onclick = () => addEnvRepoRow();
+  loadEnvRepoOptions();
   $("cfgPop").addEventListener("input", renderCfgChips);
 
   // 文档导入：按钮 + 拖到输入框
@@ -3946,12 +4252,14 @@ function boot() {
   $("btnCaseDetailDelete").onclick = deleteCaseFromDetail;
   // TC-CHECKLIST 浏览抽屉 + 详情阅读模态
   $("btnLibrary").onclick = openLibraryDrawer;
+  $("btnEnvironments").onclick = openEnvManager;
   $("btnLibDrawerClose").onclick = closeLibDrawer;
+  $("libTabEnv").onclick = async () => { setLibTab("environment"); showLibDrawer(); await loadEnvManager(); };
   $("libScrim").onclick = closeLibDrawer;
   $("libDrawerSearch").addEventListener("input", () => {
     S.lib.search = $("libDrawerSearch").value;
     if (S.lib.tab === "cases") renderCaseLibList();
-    else renderLibDrawer();
+    else if (S.lib.tab === "checklist") renderLibDrawer();
   });
   // 用例库页签：切换 / 导入 / 文本提取 / 勾选沉淀
   $("libTabChecklist").onclick = async () => { setLibTab("checklist"); await loadLibraryDrawer(); };

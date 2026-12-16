@@ -310,12 +310,47 @@ async def _events_gen(bus: RunBus, after: int):
 # ═══════════════════════════════════════════════════════════════════
 
 
+class CodeRepoBindingBody(BaseModel):
+    repo_id: str
+    source: str = "local"        # local | git
+    branch: str = ""             # 显式分支：git 源必填；本地 Git 仓必填并与实际分支一致
+
+
 class CreateSession(BaseModel):
     thread_id: str | None = None
     set_fields: list[str] = []   # 等价 --set：["project_root=/workspace", ...]
     set_env: list[str] = []      # 等价 --set-env：["platform=windows", "encoding=gbk", ...]
     artifacts_auto: bool | None = None  # 是否自动同步交付文档（None=用全局默认）
     diagram_mode: str | None = None     # off | mermaid | archify（None=用全局默认）
+    environment_id: str = ""     # 全局部署环境文档 id（可选）
+    code_repos: list[CodeRepoBindingBody] = []  # 本需求启用的代码仓库（多仓 + 显式分支）
+
+
+class EnvironmentNormalizeBody(BaseModel):
+    text: str = ""
+    env_id: str = ""
+    name: str = ""
+
+
+class EnvironmentSaveBody(BaseModel):
+    id: str
+    content: str = ""
+    text: str = ""
+    name: str = ""
+
+
+class RepoBody(BaseModel):
+    id: str
+    name: str = ""
+    local_path: str = ""
+    git_url: str = ""
+    apps: list[str] = []
+    description: str = ""
+
+
+class SessionEnvironmentBody(BaseModel):
+    environment_id: str = ""
+    code_repos: list[CodeRepoBindingBody] = []
 
 
 class SendMessage(BaseModel):
@@ -328,6 +363,147 @@ class GateDecision(BaseModel):
     selected: list[str] | None = None  # checklist_route 门禁：确认加载的业务路径
     fields: dict[str, Any] | None = None  # requirement_review 门禁：就地修改的字段（点路径 → 值）
     answers: dict[str, str] | None = None  # feature_questions 门禁：{问题原文: 回答}
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 全局环境文档库 + 代码仓库库（独立配置，需求/会话绑定时组合）
+# ═══════════════════════════════════════════════════════════════════
+
+
+@app.get("/api/environments")
+def api_list_environments(project_root: str = "") -> dict[str, Any]:
+    from devflow.environments import list_environments, resolve_root
+
+    return {
+        "root": str(resolve_root(project_root)),
+        "environments": list_environments(project_root),
+    }
+
+
+@app.get("/api/environments/{env_id}")
+def api_get_environment(env_id: str, project_root: str = "") -> dict[str, Any]:
+    from devflow.environments import get_environment
+
+    rec = get_environment(env_id, project_root)
+    if rec is None:
+        raise HTTPException(404, f"环境不存在: {env_id}")
+    return rec
+
+
+@app.post("/api/environments/normalize")
+async def api_normalize_environment(body: EnvironmentNormalizeBody) -> dict[str, Any]:
+    from devflow.environments import normalize_environment_text
+
+    content, ai_norm = await normalize_environment_text(body.text, env_id=body.env_id, name=body.name)
+    return {"content": content, "ai_normalized": ai_norm}
+
+
+@app.post("/api/environments")
+async def api_save_environment(body: EnvironmentSaveBody) -> dict[str, Any]:
+    from devflow.environments import normalize_environment_text, save_environment
+
+    content = str(body.content or "").strip()
+    text = str(body.text or "").strip()
+    ai_norm = False
+    if not content and text:
+        content, ai_norm = await normalize_environment_text(text, env_id=body.id, name=body.name)
+    elif content and not content.lstrip().startswith("---"):
+        # 用户直接保存自然语言正文：自动规范化补头部
+        content, ai_norm = await normalize_environment_text(content, env_id=body.id, name=body.name)
+    try:
+        rec = save_environment(body.id, content, name=body.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {**rec, "ai_normalized": ai_norm}
+
+
+@app.delete("/api/environments/{env_id}")
+def api_delete_environment(env_id: str) -> dict[str, Any]:
+    from devflow.environments import delete_environment
+
+    if not delete_environment(env_id):
+        raise HTTPException(404, f"环境不存在: {env_id}")
+    return {"deleted": env_id}
+
+
+@app.get("/api/repos")
+def api_list_repos(project_root: str = "") -> dict[str, Any]:
+    from devflow.code_repos import list_repos, resolve_root
+
+    return {"root": str(resolve_root(project_root)), "repos": list_repos(project_root)}
+
+
+@app.get("/api/repos/{repo_id}")
+def api_get_repo(repo_id: str, project_root: str = "") -> dict[str, Any]:
+    from devflow.code_repos import get_repo
+
+    rec = get_repo(repo_id, project_root)
+    if rec is None:
+        raise HTTPException(404, f"代码仓库不存在: {repo_id}")
+    return rec
+
+
+@app.post("/api/repos")
+def api_save_repo(body: RepoBody) -> dict[str, Any]:
+    from devflow.code_repos import save_repo
+
+    try:
+        return save_repo(
+            body.id,
+            name=body.name,
+            local_path=body.local_path,
+            git_url=body.git_url,
+            apps=body.apps,
+            description=body.description,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/repos/{repo_id}")
+def api_delete_repo(repo_id: str) -> dict[str, Any]:
+    from devflow.code_repos import delete_repo
+
+    if not delete_repo(repo_id):
+        raise HTTPException(404, f"代码仓库不存在: {repo_id}")
+    return {"deleted": repo_id}
+
+
+@app.post("/api/sessions/{tid}/environment")
+async def api_set_session_environment(tid: str, body: SessionEnvironmentBody) -> dict[str, Any]:
+    """给会话（需求）绑定环境 + 代码仓库列表；可在流程开始前/未运行时调整。"""
+    if not _thread_exists(tid):
+        raise HTTPException(404, f"会话不存在: {tid}")
+    if _session_running(tid):
+        raise HTTPException(409, "该会话正在推进中，请等当前流程结束或暂停后再切换环境")
+    lock = _tid_lock(tid)
+    async with lock:
+        graph = build_graph_with_providers()
+        vals = graph.get_state(_config(thread_id=tid)).values or {}
+        req = dict(vals.get("requirement") or {})
+        from devflow.env_binding import build_binding_patch, resolve_binding
+
+        try:
+            res = await asyncio.to_thread(
+                resolve_binding,
+                environment_id=body.environment_id,
+                code_repos=[r.model_dump() for r in body.code_repos],
+                project_root=str(req.get("project_root") or ""),
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        patch = build_binding_patch(res, req)
+        await asyncio.to_thread(_apply_case_state_plain, graph, tid, patch)
+    return {"environment_id": patch["environment_id"],
+            "environment_doc": patch["environment_doc"],
+            "code_repos": patch["code_repos"],
+            "project_root": (patch.get("requirement") or req).get("project_root", "")}
+
+
+def _apply_case_state_plain(graph: Any, tid: str, patch: dict[str, Any]) -> None:
+    """update_state 写黑板 + 若停在终审门禁则恢复 interrupt（不推进节点）。"""
+    graph.update_state(_config(thread_id=tid), patch)
+    _rearm_review_interrupt(graph, tid)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -358,6 +534,20 @@ def create_session(body: CreateSession) -> dict[str, Any]:
         from devflow.testenv import apply_env_assignments
 
         state["env_profile"] = apply_env_assignments(state.get("env_profile"), body.set_env)
+    env_id = str(getattr(body, "environment_id", "") or "").strip()
+    repo_bindings = getattr(body, "code_repos", None) or []
+    if env_id or repo_bindings:
+        from devflow.env_binding import build_binding_patch, resolve_binding
+
+        try:
+            res = resolve_binding(
+                environment_id=env_id,
+                code_repos=[r.model_dump() if hasattr(r, "model_dump") else dict(r) for r in repo_bindings],
+                project_root=str(state["requirement"].get("project_root") or ""),
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        state.update(build_binding_patch(res, state.get("requirement")))
     # 只写初始 checkpoint，不跑任何节点（省一次空澄清 LLM 调用）；
     # 首条用户消息经由 POST /messages 推进 compress → clarify_extract
     graph.update_state(_config(thread_id=tid), state)

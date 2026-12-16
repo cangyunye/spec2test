@@ -79,6 +79,10 @@ def ensure_session(
     current = dict(state.get("agent_session") or {})
     permission_mode = current.get("permission_mode") or settings.AGENT_PERMISSION_MODE
     read_roots = [str(project_root)]
+    # 多代码仓库绑定：其它仓库根在只读权限内可见（cwd/可写仍以主 project_root 为准）
+    for repo in (state.get("code_repos") or []):
+        if isinstance(repo, dict) and repo.get("root") and repo.get("root") not in read_roots:
+            read_roots.append(str(repo["root"]))
     outputs_root = current.get("output_dir") or settings.AGENT_OUTPUT_DIR
 
     if current.get("session_id"):

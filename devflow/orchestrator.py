@@ -609,6 +609,9 @@ def initial_state() -> dict[str, Any]:
         "distill_dismissed": False,
         "features": [],
         "artifact_dir": "",
+        "environment_id": "",
+        "environment_doc": "",
+        "code_repos": [],
         "artifacts_auto": settings.ARTIFACTS_AUTO,
         "diagram_mode": settings.DIAGRAM_MODE,
         "env_profile": None,            # 测试环境档案：env_check 首次进入时自动填充
