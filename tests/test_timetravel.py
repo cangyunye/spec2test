@@ -42,21 +42,21 @@ def test_downstream_fields_excludes_anchor_own_output():
 
 
 def test_downstream_fields_before_graph_generation_clears_graph():
-    """回退到 graph_type_select 之后：logic_graph 属于下游产出，应清空。"""
-    fields = downstream_fields("graph_type_select")
-    assert "logic_graph" in fields and "graph_type" not in fields
+    """回退到 requirement_review 之后：logic_graph / graph_type 属于下游产出，应清空。"""
+    fields = downstream_fields("requirement_review")
+    assert "logic_graph" in fields and "graph_type" in fields
 
 
 def test_downstream_fields_of_clarify_keeps_requirement():
     """requirement 是跨轮累积量，任何锚点都不清理。"""
-    for node in ("compress_messages", "clarify_extract", "graph_type_select"):
+    for node in ("compress_messages", "clarify_extract", "requirement_review"):
         assert "requirement" not in downstream_fields(node)
 
 
 def test_filter_retry_count_drops_downstream_only():
     retry = {"clarify_loop_cnt": 2, "graph_generate": 1, "review": 1}
     assert filter_retry_count(retry, "clarify_extract") == {}
-    assert filter_retry_count(retry, "graph_type_select") == {"clarify_loop_cnt": 2}
+    assert filter_retry_count(retry, "requirement_review") == {"clarify_loop_cnt": 2}
     assert filter_retry_count(retry, "review") == retry
 
 
@@ -85,12 +85,12 @@ def _new_thread(graph, text: str) -> str:
 
 
 def _drive_to_graph_done(graph, tid: str) -> None:
-    """确认需求 → 选图种类 → mock 制图，推进到 END。"""
+    """确认需求 → 自动制图/清单/设计 → 终审通过，推进到 END。"""
     cfg = {"configurable": {"thread_id": tid}}
     assert "requirement_review" in (graph.get_state(cfg).next or [])
     list(graph.stream(Command(resume="confirm"), cfg, stream_mode="updates"))
-    assert "graph_type_select" in (graph.get_state(cfg).next or [])
-    list(graph.stream(Command(resume="flowchart"), cfg, stream_mode="updates"))
+    assert "review" in (graph.get_state(cfg).next or [])
+    list(graph.stream(Command(resume="approve"), cfg, stream_mode="updates"))
     assert graph.get_state(cfg).next == ()
 
 
@@ -131,22 +131,20 @@ def test_list_steps_message_ids_map_bubbles_to_anchors():
     assert containing[-1] is steps[-1], "首条消息之前没有更早存档（前端据此走回填兜底）"
 
 
-def test_revert_to_graph_type_select_clears_graph_and_reruns():
-    """回退到选完图种类的时点：logic_graph 清空，续跑重新制图。"""
+def test_revert_to_requirement_review_clears_graph_and_reruns():
+    """回退到需求确认完成时点：logic_graph 清空，续跑重新制图。"""
     graph = build_graph()
     tid = _new_thread(graph, "开发一个桌面计算器，支持四则运算与除零报错提示")
     _drive_to_graph_done(graph, tid)
     old_graph = graph.get_state({"configurable": {"thread_id": tid}}).values["logic_graph"]
     assert old_graph
 
-    anchor = next(s for s in list_steps(graph, tid) if s["node"] == "graph_type_select")
+    anchor = next(s for s in list_steps(graph, tid) if s["node"] == "requirement_review")
     result = revert(graph, tid, anchor["checkpoint_id"])
 
     snap = graph.get_state({"configurable": {"thread_id": tid}})
     vals = snap.values
     assert vals.get("logic_graph") is None, "回退后旧图应已清空"
-    assert vals.get("graph_type") == "flowchart", "锚点节点（选图种类）自身的产出应保留"
-    # graph_type_select 是本锚点节点自身，产出不属于下游
     assert result["next"] == ["graph_generate"]
     assert result["checkpoint_id"] != anchor["checkpoint_id"]
     assert result["checkpoint_id_old"] == anchor["checkpoint_id"]
@@ -155,7 +153,7 @@ def test_revert_to_graph_type_select_clears_graph_and_reruns():
     list(graph.stream(None, {"configurable": {"thread_id": tid, "checkpoint_id": result["checkpoint_id"]}},
                       stream_mode="updates"))
     done = graph.get_state({"configurable": {"thread_id": tid}})
-    assert done.next == () and done.values.get("logic_graph")
+    assert done.next == ("review",) and done.values.get("logic_graph")
     assert len(list_steps(graph, tid)) > 0
     old_still_there = [
         s for s in list_steps(graph, tid) if s["checkpoint_id"] == anchor["checkpoint_id"]
@@ -200,7 +198,7 @@ def test_revert_with_field_edits_updates_requirement():
     tid = _new_thread(graph, "开发一个桌面计算器，支持四则运算与除零报错提示")
     _drive_to_graph_done(graph, tid)
 
-    anchor = next(s for s in list_steps(graph, tid) if s["node"] == "graph_type_select")
+    anchor = next(s for s in list_steps(graph, tid) if s["node"] == "requirement_review")
     revert(graph, tid, anchor["checkpoint_id"],
            fields={"project_context": "改后的项目背景", "edge_cases": ["除零"]})
 

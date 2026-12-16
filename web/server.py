@@ -38,15 +38,28 @@ from langgraph.types import Command
 from pydantic import BaseModel
 
 from devflow import agent_runtime
+from devflow.artifacts_docs import (
+    DIAGRAM_MODES,
+    artifacts_dir_for,
+    docs_bundle_zip,
+    normalize_diagram_mode,
+    sync_artifacts,
+)
 from devflow.case_library import register_cases as register_adopted_cases
 from devflow.cli import _config, _thread_exists, apply_assignments
 from devflow.checklist.library import validate_rel_dir
 from devflow.config import legacy_env_warnings, settings
 from devflow.doc_reader import read_doc
 from devflow.feature_split import next_case_id
-from devflow.doctor import first_run_notice
+from devflow.notices import first_run_notice
 from devflow.events import events_from_stream
-from devflow.orchestrator import _get_sqlite_conn, build_graph_with_providers, initial_state
+from devflow.orchestrator import (
+    _get_sqlite_conn,
+    build_graph_with_providers,
+    checkpoint_delete_thread,
+    checkpoint_lock,
+    initial_state,
+)
 from devflow.timetravel import list_steps, revert as revert_thread
 
 logger = logging.getLogger(__name__)
@@ -128,8 +141,7 @@ def _clear_run_mark(tid: str) -> None:
 
 
 # interrupt 门禁节点：停在这些位置 = 等用户决策，重启后不自动跑
-_GATE_NODES = {"requirement_review", "graph_type_select", "graph_review", "env_review",
-               "checklist_route_gate", "feature_gate", "review"}
+_GATE_NODES = {"requirement_review", "review"}
 
 
 def _gate_pending(graph: Any, tid: str) -> bool:
@@ -198,7 +210,7 @@ async def _run_graph(graph: Any, tid: str, input_msg: Any, bus: RunBus, lock: as
     """后台推进图：同步 stream → to_thread → 事件写总线并广播。客户端断开无感。"""
     q: asyncio.Queue = asyncio.Queue()
 
-    def run() -> None:
+    def run_unscoped() -> None:
         stopped = False
         try:
             for event in events_from_stream(
@@ -216,7 +228,19 @@ async def _run_graph(graph: Any, tid: str, input_msg: Any, bus: RunBus, lock: as
         finally:
             if stopped:
                 q.put_nowait({"type": "stopped"})
-            q.put_nowait({"type": "stream_end", "stage": "paused"})
+            # 阶段边界自动同步人读交付文档（SUMMARY/SPEC/CASES/TASKS）；失败不影响主流程
+        try:
+            vals = graph.get_state(_config(thread_id=tid)).values or {}
+            sync_artifacts(tid, vals)
+        except Exception:  # noqa: BLE001
+            logger.warning("同步交付文档失败 tid=%s", tid, exc_info=True)
+        q.put_nowait({"type": "stream_end", "stage": "paused"})
+
+    def run() -> None:
+        from devflow import llm_agent
+
+        with llm_agent.task_scope(tid):
+            run_unscoped()
 
     thread_task = asyncio.create_task(asyncio.to_thread(run))
     try:
@@ -290,7 +314,8 @@ class CreateSession(BaseModel):
     thread_id: str | None = None
     set_fields: list[str] = []   # 等价 --set：["project_root=/workspace", ...]
     set_env: list[str] = []      # 等价 --set-env：["platform=windows", "encoding=gbk", ...]
-    doc_manifest: dict[str, Any] | None = None  # 文档目录层（POST /api/doc/index 的返回值）
+    artifacts_auto: bool | None = None  # 是否自动同步交付文档（None=用全局默认）
+    diagram_mode: str | None = None     # off | mermaid | archify（None=用全局默认）
 
 
 class SendMessage(BaseModel):
@@ -305,15 +330,6 @@ class GateDecision(BaseModel):
     answers: dict[str, str] | None = None  # feature_questions 门禁：{问题原文: 回答}
 
 
-class ActiveProviderBody(BaseModel):
-    name: str                    # LLM_PROVIDERS_JSON 里的条目名（模型池展开后含 :model 后缀）
-    model: str | None = None     # 可选；条目本身已含具体模型时可不传
-
-
-class CheckProviderBody(BaseModel):
-    name: str | None = None      # 不传 = 检测全部
-
-
 # ═══════════════════════════════════════════════════════════════════
 # 会话
 # ═══════════════════════════════════════════════════════════════════
@@ -326,17 +342,22 @@ def create_session(body: CreateSession) -> dict[str, Any]:
         raise HTTPException(409, f"会话已存在: {tid}")
     graph = build_graph_with_providers()
     state = initial_state()
+    state["artifact_dir"] = str(artifacts_dir_for(tid))
+    if getattr(body, "artifacts_auto", None) is not None:
+        state["artifacts_auto"] = bool(body.artifacts_auto)
+    if getattr(body, "diagram_mode", None):
+        raw_mode = str(body.diagram_mode).strip().lower()
+        if raw_mode not in DIAGRAM_MODES:
+            raise HTTPException(400, f"diagram_mode 非法: {body.diagram_mode}（可选 {' / '.join(DIAGRAM_MODES)}）")
+        state["diagram_mode"] = normalize_diagram_mode(raw_mode)
     if body.set_fields:
         state["requirement"] = apply_assignments(state["requirement"], body.set_fields)
     if getattr(body, "set_env", None):
-        # 测试环境档案预填（等价 CLI --set-env）：环境门禁按它跑预检
+        # 测试环境档案预填（等价 CLI --set-env）：env_check 按它跑预检
         # （getattr：旧客户端 / 测试用的鸭子类型 body 可能没有这个字段）
         from devflow.testenv import apply_env_assignments
 
         state["env_profile"] = apply_env_assignments(state.get("env_profile"), body.set_env)
-    if getattr(body, "doc_manifest", None):
-        # 文档目录层：目录+坐标进 state，章节正文留磁盘（澄清阶段分章抽取）
-        state["doc_manifest"] = body.doc_manifest
     # 只写初始 checkpoint，不跑任何节点（省一次空澄清 LLM 调用）；
     # 首条用户消息经由 POST /messages 推进 compress → clarify_extract
     graph.update_state(_config(thread_id=tid), state)
@@ -362,9 +383,10 @@ def list_sessions() -> list[dict[str, Any]]:
     """会话列表：thread_id + 标题（需求名 → 背景摘要 → 首条用户消息）+ 阶段 + 是否有图。按最近活动排序。"""
     conn = _get_sqlite_conn()
     try:
-        rows = conn.execute(
-            "SELECT thread_id, MAX(checkpoint_id) FROM checkpoints GROUP BY thread_id"
-        ).fetchall()
+        with checkpoint_lock():
+            rows = conn.execute(
+                "SELECT thread_id, MAX(checkpoint_id) FROM checkpoints GROUP BY thread_id"
+            ).fetchall()
     except Exception:
         rows = []
     # checkpoint_id 是时间有序 UUID，字符串序即时间序
@@ -463,33 +485,6 @@ async def revert_session(tid: str, body: RevertBody) -> dict[str, Any]:
     return {**info, "run": started}
 
 
-@app.get("/api/sessions/{tid}/graph-type-candidates")
-def graph_type_candidates(tid: str) -> dict[str, Any]:
-    """制图前图种类候选：与 graph_type_select 门禁同源的规则推断。
-
-    会话恢复（刷新/重开页面）时前端重放选择卡用；pending=true 表示门禁仍在等待选择。
-    """
-    if not _thread_exists(tid):
-        raise HTTPException(404, f"会话不存在: {tid}")
-    graph = build_graph_with_providers()
-    try:
-        snap = graph.get_state(_config(thread_id=tid))
-    except Exception as e:
-        raise HTTPException(404, f"会话不存在或读取失败: {e}")
-    vals = snap.values or {}
-    from devflow.graph_types import suggest_graph_types
-    from devflow.schemas import has_project_code
-
-    req = vals.get("requirement") or {}
-    return {
-        "candidates": suggest_graph_types(req),
-        "graph_type": vals.get("graph_type"),
-        # 跳过制图仅对未提供项目代码的会话开放（代码模式下游消费图结构）
-        "can_skip": not has_project_code(req),
-        "pending": "graph_type_select" in list(snap.next or []),
-    }
-
-
 @app.get("/api/sessions/{tid}/requirement-review")
 def requirement_review_payload_endpoint(tid: str) -> dict[str, Any]:
     """制图前需求确认门禁载荷：与 requirement_review 节点同源重算（读 state.requirement）。
@@ -510,58 +505,6 @@ def requirement_review_payload_endpoint(tid: str) -> dict[str, Any]:
     return {
         **requirement_review_payload(vals),
         "pending": "requirement_review" in list(snap.next or []),
-    }
-
-
-@app.get("/api/sessions/{tid}/env-review")
-def env_review_payload_endpoint(tid: str) -> dict[str, Any]:
-    """测试环境门禁载荷：与 env_review 节点同源重算（读 state.env_profile / env_preflight）。
-
-    会话恢复时前端用它重放确认卡；pending=true 表示门禁仍在等待确认。
-    interrupt 载荷不落 checkpoint，所以这里按 state 重算（与 requirement_review 同法）。
-    """
-    if not _thread_exists(tid):
-        raise HTTPException(404, f"会话不存在: {tid}")
-    graph = build_graph_with_providers()
-    try:
-        snap = graph.get_state(_config(thread_id=tid))
-    except Exception as e:
-        raise HTTPException(404, f"会话不存在或读取失败: {e}")
-    from devflow.nodes import env_review_payload
-
-    return {
-        **env_review_payload(snap.values or {}),
-        "pending": "env_review" in list(snap.next or []),
-    }
-
-
-@app.get("/api/sessions/{tid}/checklist-candidates")
-def checklist_candidates(tid: str) -> dict[str, Any]:
-    """清单路由候选树：与 checklist_route_gate 门禁同源（读 match 节点落盘的 state）。
-
-    会话恢复时前端重放确认卡用；pending=true 表示门禁仍在等待确认。
-    零 LLM 重算——候选树在 interrupt 前已由 checklist_route_match 写入 checkpoint。
-    """
-    if not _thread_exists(tid):
-        raise HTTPException(404, f"会话不存在: {tid}")
-    graph = build_graph_with_providers()
-    try:
-        snap = graph.get_state(_config(thread_id=tid))
-    except Exception as e:
-        raise HTTPException(404, f"会话不存在或读取失败: {e}")
-    vals = snap.values or {}
-    route = vals.get("checklist_route") or {}
-    candidates = route.get("candidates") or []
-    return {
-        "root": route.get("root", ""),
-        "candidates": candidates,
-        # matched=有候选 / no_match=库有内容但无匹配 / empty_library=空库；
-        # 旧 checkpoint 无 status 时按候选有无推断
-        "status": route.get("status") or ("matched" if candidates else "empty_library"),
-        "business_count": int(route.get("business_count") or 0),
-        "decision": route.get("decision"),
-        "selected": route.get("selected") or [],
-        "pending": "checklist_route_gate" in list(snap.next or []),
     }
 
 
@@ -592,46 +535,15 @@ def _serialize_state(values: Any) -> dict[str, Any]:
     return out
 
 
-def _cleanup_doc_index(tid: str) -> None:
-    """回收会话的文档目录层磁盘产物（DOC_INDEX_ROOT 限定内，防误删任意路径）。
-
-    覆盖两处：<DOC_INDEX_ROOT>/<tid>（聊天路径识别建）与 manifest.root 指向的
-    目录（/api/doc/index 的 upload-<uuid> 建后经 doc_manifest 挂进会话）。
-    """
-    from devflow.config import legacy_env_warnings, settings
-
-    allowed = Path(settings.DOC_INDEX_ROOT).resolve()
-    targets: list[Path] = [allowed / tid]
-    try:
-        graph = build_graph_with_providers()
-        vals = graph.get_state(_config(thread_id=tid)).values or {}
-        root = str((vals.get("doc_manifest") or {}).get("root") or "")
-        if root:
-            rp = Path(root).resolve()
-            if rp.parent == allowed and rp.is_dir():
-                targets.append(rp)
-    except Exception:
-        pass  # 回收是尽力而为，不影响删除主流程
-    for t in targets:
-        shutil.rmtree(t, ignore_errors=True)
-
-
 @app.delete("/api/sessions/{tid}")
 def delete_session(tid: str) -> dict[str, Any]:
     if not _thread_exists(tid):
         raise HTTPException(404, f"会话不存在: {tid}")
     if _session_running(tid):
         raise HTTPException(409, "会话正在推进中，先等流程暂停再删除")
-    conn = _get_sqlite_conn()
-    for table in ("checkpoints", "writes"):
-        try:
-            conn.execute(f"DELETE FROM {table} WHERE thread_id = ?", (tid,))
-        except Exception:
-            pass  # 表不存在则跳过
-    conn.commit()
+    checkpoint_delete_thread(tid)
     _clear_run_mark(tid)
     _buses.pop(tid, None)
-    _cleanup_doc_index(tid)
     return {"deleted": tid}
 
 
@@ -660,103 +572,22 @@ async def extract_doc(file: UploadFile = File(...)) -> dict[str, Any]:
     return {"name": file.filename, "chars": len(text), "text": text}
 
 
-@app.post("/api/doc/index")
-async def index_docs(
-    files: list[UploadFile] = File(...),
-    kinds: list[str] | None = Form(None),
-) -> dict[str, Any]:
-    """多文档摄入 → doc manifest（大需求文档集的目录层）。
-
-    文档类型自动识别：kinds 不传时按内容嗅探分拣（JSON 精确判 OpenAPI/Schema，
-    Markdown 按端点/字段密度启发，模糊回退需求）；kinds 传了则显式指定（与 files
-    一一对应，requirement / api / model），用于自动识别失手时人工纠偏。
-    构建产物落在 DOC_INDEX_ROOT/upload-<uuid>/（manifest.json + cache/ 正文缓存），
-    返回的 manifest 原样传给 POST /api/sessions 的 doc_manifest 字段即可：
-    会话澄清阶段会自动分章抽取，正文不整份进上下文。
-    """
-    from devflow.config import legacy_env_warnings, settings
-    from devflow.doc_index import build_doc_index, classify_docs
-
-    if kinds is not None and len(files) != len(kinds):
-        raise HTTPException(400, f"files({len(files)}) 与 kinds({len(kinds)}) 数量不一致")
-    if kinds:
-        bad = [k for k in kinds if k not in ("requirement", "api", "model")]
-        if bad:
-            raise HTTPException(400, f"非法 kind: {bad}（仅 requirement / api / model）")
-
-    root = Path(settings.DOC_INDEX_ROOT) / f"upload-{uuid.uuid4().hex[:8]}"
-    saved: list[Path] = []
-    for f in files:
-        suffix = Path(f.filename or "").suffix.lower()
-        if suffix not in (".docx", ".txt", ".md", ".json"):
-            raise HTTPException(415, f"不支持的格式 {suffix}（{f.filename}）")
-        data = await f.read()
-        if len(data) > 20 * 1024 * 1024:
-            raise HTTPException(413, f"文件超过 20MB 上限: {f.filename}")
-        dest = root / "source" / f"{len(saved)}_{Path(f.filename or 'doc').name}"
-        saved.append((dest, data))
-
-    def _build() -> dict[str, Any]:
-        # 重 IO（落盘 + 嗅探分类 + docx 解析 + 缓存写入）放线程池：build_doc_index
-        # 是同步实现，直接跑在 async 端点会阻塞事件循环（所有会话的 SSE 停摆）
-        for dest, data in saved:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-        if kinds is None:
-            by_req, by_api, by_model = classify_docs([dest for dest, _ in saved])
-        else:
-            by_kind: dict[str, list[Path]] = {
-                "requirement": [], "api": [], "model": [],
-            }
-            for dest, kind in zip([dest for dest, _ in saved], kinds):
-                by_kind[kind].append(dest)
-            by_req = by_kind["requirement"]
-            by_api = by_kind["api"]
-            by_model = by_kind["model"]
-        return build_doc_index(by_req, by_api, by_model, root=root)
-
-    try:
-        manifest = await asyncio.to_thread(_build)
-    except (FileNotFoundError, ValueError, ImportError) as e:
-        shutil.rmtree(root, ignore_errors=True)  # 失败不残留半成品目录
-        raise HTTPException(422, f"文档摄入失败: {e}")
-    return manifest
-
-
 # ═══════════════════════════════════════════════════════════════════
 # 配置自检
 # ═══════════════════════════════════════════════════════════════════
 
 
-def _mask(key: str) -> str:
-    # 占位/示例 key 一律视为未配置
-    if not key or key.startswith(("sk-your", "sk-dummy")):
-        return ""
-    return f"{key[:6]}…{key[-4:]}" if len(key) > 14 else "已配置"
-
-
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    providers = [
-        {
-            "name": p.get("name", ""),
-            "model": p.get("model", ""),
-            "base_url": str(p.get("base_url", "")),
-            "key": _mask(str(p.get("api_key", ""))),
-        }
-        for p in settings.LLM_PROVIDERS
-    ]
     db_path = settings.CHECKPOINT_SQLITE_PATH
     return {
         "llm": {
-            "providers": providers,
+            "backend": "agent",
             "mock_fallback": settings.LLM_USE_MOCK_FALLBACK,
-            "mode": "providers" if providers else "legacy",
         },
-        "pipeline": {
-            "test_gen": __import__("os").getenv("TEST_GEN_PROVIDER", "agent"),
-            "code_search": __import__("os").getenv("CODE_SEARCH_PROVIDER", "agent"),
-            "code_edit": __import__("os").getenv("CODE_EDIT_PROVIDER", "agent"),
+        "providers": {
+            "mode": "mock" if __import__("os").getenv("DEVFLOW_PROVIDERS", "agent") == "mock"
+            else "agent",
         },
         "agents": {
             "active": settings.AGENT_NAME,
@@ -768,87 +599,17 @@ def health() -> dict[str, Any]:
     }
 
 
-def _provider_chain() -> list[dict[str, Any]]:
-    """当前生效的 provider 链：已停用的排末尾并标记，其余按「粘性成功者优先」排序。"""
-    from devflow.llm_client import _disabled_providers, _sticky_provider, _candidates_providers
-
-    live = [
-        {
-            "name": p.get("name", ""),
-            "model": p.get("model", ""),
-            "models": list(p.get("models") or [p.get("model")]),
-            "disabled": False,
-            "sticky": p.get("name") == _sticky_provider,
-        }
-        for p in _candidates_providers()
-    ]
-    disabled = [
-        {
-            "name": p.get("name", ""),
-            "model": p.get("model", ""),
-            "models": list(p.get("models") or [p.get("model")]),
-            "disabled": True,
-            "sticky": False,
-        }
-        for p in settings.LLM_PROVIDERS
-        if p.get("name") in _disabled_providers
-    ]
-    return live + disabled
-
-
-@app.get("/api/providers")
-def list_providers() -> dict[str, Any]:
-    """provider 链（生效顺序：粘性成功者优先；已确认无效的排末尾并标记）+ mock 兜底开关。
-
-    供首页供应商面板展示与选择；链顺序可在运行期通过 /api/providers/active 调整。
-    """
-    chain = _provider_chain()
-    sticky = next((c["name"] for c in chain if c.get("sticky")), None)
-    return {"chain": chain, "sticky": sticky, "mock_fallback": settings.LLM_USE_MOCK_FALLBACK}
-
-
-@app.post("/api/providers/active")
-def set_active_provider(body: ActiveProviderBody) -> dict[str, Any]:
-    """把指定 provider(+model) 条目挪到 fallback 链首位。
-
-    进程内全局生效（不改 .env，重启后回到 LLM_PROVIDERS_JSON / LLM_ACTIVE_MODEL 的顺序）。
-    """
-    for i, p in enumerate(settings.LLM_PROVIDERS):
-        if p.get("name") == body.name and (
-            body.model is None or p.get("model") == body.model
-        ):
-            settings.LLM_PROVIDERS.insert(0, settings.LLM_PROVIDERS.pop(i))
-            # 模型实例按 spec 内容缓存，与顺序无关，无需清缓存
-            return {"chain": _provider_chain(), "active": {"name": body.name, "model": body.model}}
-    raise HTTPException(404, f"未找到 provider 条目: {body.name!r} (model={body.model!r})")
-
-
-@app.post("/api/providers/check")
-async def check_providers(body: CheckProviderBody | None = None) -> dict[str, Any]:
-    """对 provider 做一次最小连通性调用（name 缺省 = 检测全部），返回诊断报告。
-
-    检测通过自动解除停用；鉴权失败（401/403）自动停用——服务端确认无效后就不再使用。
-    """
-    from devflow.llm_client import check_llm_all, check_llm_provider, disable_provider, enable_provider
-
-    if body and body.name:
-        spec = next((p for p in settings.LLM_PROVIDERS if p.get("name") == body.name), None)
-        if spec is None:
-            raise HTTPException(404, f"未找到 provider 条目: {body.name!r}")
-        reports = [await check_llm_provider(spec, timeout_sec=12)]
-    else:
-        reports = await check_llm_all()
-    for rep in reports:
-        if rep.get("ok"):
-            enable_provider(rep.get("name", ""))
-        elif rep.get("error_code") == "HTTP.AUTH":
-            disable_provider(rep.get("name", ""), str(rep.get("error_message") or ""))
-    return {"reports": reports, "chain": _provider_chain()}
-
-
 # ═══════════════════════════════════════════════════════════════════
 # 导出（CLI export 的 Web 等价）
 # ═══════════════════════════════════════════════════════════════════
+
+
+_DOC_EXPORT_MAP = {
+    "summary": "SUMMARY.md",
+    "spec": "SPEC.md",
+    "cases": "CASES.md",
+    "tasks": "TASKS.md",
+}
 
 
 @app.get("/api/sessions/{tid}/export")
@@ -859,6 +620,28 @@ def export_session(tid: str, format: str = "md") -> Any:
     vals = graph.get_state(_config(thread_id=tid)).values or {}
     if format == "json":
         return _serialize_state(vals)  # FastAPI 自动 JSON 化
+    if format in _DOC_EXPORT_MAP or format == "docs":
+        # 显式导出：即使关掉自动同步也生成/刷新文档（仍不覆盖人改过的文档）
+        sync_artifacts(tid, vals, force=True)
+        docs_dir = artifacts_dir_for(tid, vals)
+        if format == "docs":
+            data = docs_bundle_zip(tid, vals, docs_dir=docs_dir)
+            if data is None:
+                raise HTTPException(404, "尚未生成交付文档（SUMMARY / SPEC / CASES / TASKS）")
+            from urllib.parse import quote
+
+            filename = f"casecraft-docs-{tid}.zip"
+            return StreamingResponse(
+                iter([data]),
+                media_type="application/zip",
+                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+            )
+        filename = _DOC_EXPORT_MAP[format]
+        path = docs_dir / filename
+        if not path.is_file():
+            raise HTTPException(404, f"尚未生成交付文档: {filename}")
+        return _download(path.read_text(encoding="utf-8"),
+                         filename=f"casecraft-{format}-{tid}.md", media_type="text/markdown")
     if format == "scripts":
         # 自动化测试脚本包（pytest 套件 + 平台运行器 + README）：远程环境带走执行
         import io
@@ -1076,9 +859,10 @@ def library_roots() -> dict[str, Any]:
 
     conn = _get_sqlite_conn()
     try:
-        rows = conn.execute(
-            "SELECT thread_id, MAX(checkpoint_id) FROM checkpoints GROUP BY thread_id"
-        ).fetchall()
+        with checkpoint_lock():
+            rows = conn.execute(
+                "SELECT thread_id, MAX(checkpoint_id) FROM checkpoints GROUP BY thread_id"
+            ).fetchall()
     except Exception:
         rows = []
     rows.sort(key=lambda r: str(r[1] or ""), reverse=True)
@@ -1224,7 +1008,7 @@ def _commit_checklist_core(
     rel_dir_raw: str, scenario_md: str, checklist_md: str, project_root: str
 ) -> dict[str, Any]:
     """清单落库共用核心：会话沉淀（/sessions/{tid}/checklist/commit）与
-    无会话独立沉淀（/library/commit）同走此处。"""
+    无会话独立沉淀（/api/library/commit）同走此处。"""
     rel_dir = validate_rel_dir(rel_dir_raw)
     if not rel_dir:
         raise HTTPException(400, f"非法的业务目录名: {rel_dir_raw!r}")
@@ -1319,7 +1103,7 @@ async def case_library_extract(
     聊天记录、markdown 均可）。只整理不创作：LLM 只提取输入里真实存在的用例；
     mock 兜底/LLM 失败转 502（编造数据不能当解析结果），没解析出用例转 422。
     返回的 cases 由前端渲染成勾选表格，勾选子集经 /register 登记入库、
-    经 /library/distill（直通 cases）归纳为清单。
+    经 /api/library/distill（直通 cases）归纳为清单。
     """
     import tempfile
 
@@ -1507,152 +1291,12 @@ def _notice(level: str, text: str) -> dict[str, Any]:
     return {"id": uuid.uuid4().hex[:8], "level": level, "text": text, "at": time.time()}
 
 
-def _commit_intake(graph: Any, tid: str, vals: dict[str, Any],
-                   patch: dict[str, Any], notices: list[dict[str, Any]]) -> None:
-    """载入结果落 checkpoint（通知随同一笔写入，持久可回放）+ 通知推事件总线（在线端实时）。
-
-    通知是 UI 渠道：只进 state.notices，绝不进 messages——LLM 抽取与压缩永远
-    看不到它；前端按 notice.id 对「实时事件」与「会话回放」去重。
-    """
-    if notices:
-        kept = [n for n in (vals.get("notices") or []) if isinstance(n, dict)][-49:]
-        patch["notices"] = kept + notices
-    graph.update_state(_config(thread_id=tid), patch)
-    for n in notices:
-        _push_bus_event(tid, {"type": "notice", "notice": n})
-
-
-def _intake_doc_paths(graph: Any, tid: str, vals: dict[str, Any], text: str) -> dict[str, Any]:
-    """解析消息里的文档路径并摄入文档集（复用 doc_intake.intake_corpus 唯一实现）。
-
-    路径解析是确定性规则：token 提取 + 「磁盘上存在的最长前缀」扫描兜底（含空格/
-    中文/引号的粘贴形态天然支持）；要不要按文档处理由用户在前端确认 chip 上显式
-    决定——服务端不猜意图、不改写消息、不往对话流注入提示（通知走 state.notices
-    + 事件总线，LLM transcript 只留真实对话）。同步重 IO / CLI 子进程，调用方须
-    放线程池，且只在会话锁内执行。
-
-    返回 {found, mode, provider, consumed, residual, expanded, skipped, summary,
-    corpus_chars, notices[, hint]}；found=False 时带 hint（HTTP 层转 422）。
-    residual = 剥掉已处理路径后的残余正文：非空由前端按普通消息发送；为空则由
-    端点直接启动抽取轮（clarify 的 manifest 分支不依赖用户消息）。
-    """
-    from devflow.config import legacy_env_warnings, settings
-    from devflow.doc_index import extract_doc_candidates, expand_doc_inputs, scan_existing_paths
-    from devflow.doc_intake import intake_corpus
-
-    candidates = extract_doc_candidates(text)
-    # 文件直取；目录按白名单扩展名一层展开（上限防整盘目录灌爆）
-    existing, _expanded, skipped = expand_doc_inputs(
-        candidates, max_files=max(1, settings.DOC_DIR_MAX_FILES)
-    )
-    # token 切分不认识带空格路径（粘贴自资源管理器常见）：候选全部落空、或存在
-    # 跳过项时，用文件系统扫描兜底（最长存在前缀），命中则并入候选。
-    # 例：「…/需求 文档 集 目录下」会先切出半截候选「…/需求」，扫描能还原完整目录。
-    if not existing or skipped:
-        candidates += [p for p in scan_existing_paths(text) if p not in candidates]
-    consumed = list(dict.fromkeys(candidates))
-
-    result = intake_corpus(
-        consumed,
-        root=Path(settings.DOC_INDEX_ROOT) / tid,
-        requirement=vals.get("requirement") or {},
-        requirement_sources=dict(vals.get("requirement_sources") or {}),
-        max_files=max(1, settings.DOC_DIR_MAX_FILES),
-    )
-    residual = text
-    for p in consumed:
-        residual = residual.replace(p, " ")
-    residual = re.sub(r"\s+", " ", residual).strip()
-
-    if result.error:
-        return {"found": False, "consumed": [], "residual": residual,
-                "skipped": result.skipped, "hint": result.error}
-
-    notices = [_notice(n["level"], n["text"]) for n in result.notices]
-    patch: dict[str, Any] = {"doc_manifest": result.doc_manifest}
-    if result.extract_now:
-        patch.update({
-            "requirement": result.requirement,
-            "requirement_sources": result.requirement_sources,
-            "doc_index_extracted": True,  # agent 已预填，无须再走分章抽取
-            "doc_source_paths": list(result.files),
-            "requirement_confirmed": False,
-        })
-    _commit_intake(graph, tid, vals, patch, notices)
-    m = result.doc_manifest or {}
-    return {
-        "found": True, "mode": result.mode, "provider": result.provider,
-        "consumed": consumed, "residual": residual,
-        "expanded": result.expanded, "skipped": result.skipped,
-        "summary": {
-            "docs": len(m.get("docs") or []), "apis": len(m.get("apis") or []),
-            "models": len(m.get("models") or []),
-        },
-        "corpus_chars": result.corpus_chars, "notices": notices,
-    }
-
-
-class DocIntakeBody(BaseModel):
-    text: str  # 用户消息原文（前端「载入文档」chip 确认后原样提交）
-
-
-@app.post("/api/sessions/{tid}/doc/intake")
-async def intake_docs(tid: str, body: DocIntakeBody) -> dict[str, Any]:
-    """解析消息里的文档路径并摄入文档集（显式交互，等价 CLI --from-doc）。
-
-    前端检测到消息疑似包含文档路径时弹确认 chip，用户点「载入文档集」才调用
-    本端点；点「仍按文本发送」则消息走 /messages 纯文本通道。会话锁内执行
-    （update_state 与运行中的图互斥）；重 IO（扫描/解析/agent 子进程）放线程池。
-
-    成功 → {found, mode, provider, consumed, residual, notices, kicked, ...}：
-    前端渲染 notices、剥掉 consumed 路径后把残余正文按普通消息发送；残余为空
-    时本端点已直接 start_run 启动抽取轮（kicked=true），前端只需挂 SSE。
-    found=false（路径都不可读）→ 422 + 引导文案，消息仍可按文本发送。
-    """
-    if not _thread_exists(tid):
-        raise HTTPException(404, f"会话不存在: {tid}")
-    if _session_running(tid):
-        raise HTTPException(409, "该会话正在推进中，请等当前流程结束或暂停后再载入文档")
-    graph = build_graph_with_providers()
-    if _gate_pending(graph, tid):
-        raise HTTPException(409, "当前有等待确认的门禁，请先在门禁卡片上完成选择，再载入文档")
-    if _paused_midway(graph, tid):
-        raise HTTPException(409, "流程已终止在半途：请先点输入框的「⏵ 继续」从断点续跑，再载入文档")
-    async with _tid_lock(tid):
-        try:
-            vals = graph.get_state(_config(thread_id=tid)).values or {}
-        except Exception as e:
-            raise HTTPException(404, f"会话不存在或读取失败: {e}")
-        if vals.get("doc_manifest"):
-            raise HTTPException(409, "会话已挂载文档目录，不再重复载入；如需更换文档集请新开会话")
-        from devflow.nodes.clarify import _requirement_has_content
-
-        if _requirement_has_content(vals.get("requirement") or {}):
-            raise HTTPException(409, (
-                "本会话已写入过需求内容——两份需求来源混在一起会让覆盖自检失真，"
-                "本次未载入。建议新开会话，首条消息直接贴文档路径后点「载入文档集」；"
-                "或把文档里的关键信息直接描述给我。"
-            ))
-        result = await asyncio.to_thread(_intake_doc_paths, graph, tid, vals, body.text)
-    if not result.get("found"):
-        raise HTTPException(422, result.get("hint") or "未能载入文档")
-    # 纯路径消息（残余正文为空）：直接启动抽取轮——clarify 的 manifest 分支
-    # 不依赖用户消息；agent 预填模式则直奔需求确认门禁
-    kicked = False
-    if not str(result.get("residual") or "").strip():
-        r = await start_run(tid, {"messages": []})
-        kicked = bool(r.get("accepted"))
-    return {**result, "kicked": kicked}
-
-
 @app.post("/api/sessions/{tid}/messages")
 async def send_message(tid: str, body: SendMessage) -> dict[str, Any]:
     """提交用户消息：立即返回，进度走 GET /events 订阅。
 
-    消息原文原样进对话——服务端不再从聊天文本识别文档路径，也不剥改文本或
-    注入提示消息（旧行为已移除）。文档载入走显式交互：前端检测到消息疑似
-    包含路径时弹确认 chip，用户确认后调 POST /api/sessions/{tid}/doc/intake，
-    载入成功后前端剥掉已处理的路径、把残余正文作为普通消息发到这里。
+    消息原文原样进对话，不剥改文本、不注入提示消息。文档路径直接写在消息里即可，
+    由 Agent 自己读。
     """
     if not _thread_exists(tid):
         raise HTTPException(404, f"会话不存在: {tid}")
@@ -2012,11 +1656,6 @@ def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
-@app.get("/library")
-def library_page() -> FileResponse:
-    """独立清单库浏览页（顶栏入口 + 清单弹窗「新页面打开」）。"""
-    return FileResponse(STATIC_DIR / "library.html")
-
 
 # ═══════════════════════════════════════════════════════════════════
 # 首次启动预检（非阻塞）：缺 .env 时打印一次引导，不拦启动
@@ -2036,7 +1675,11 @@ async def _startup_agent_check() -> None:
     if os.getenv("DEVFLOW_STARTUP_AGENT_CHECK", "0").strip().lower() in ("0", "false", "no", "off", ""):
         return
     reports = await asyncio.to_thread(agent_runtime.list_agents)
-    bad = [r for r in reports if not r.get("ok")]
+    # 占位实现（未接入的 Agent）不算「不可用」，不打扰启动日志
+    bad = [
+        r for r in reports
+        if not r.get("ok") and (r.get("capabilities") or {}).get("implemented") is not False
+    ]
     required = [r for r in bad if r.get("name") == settings.AGENT_NAME]
     if required:
         r = required[0]

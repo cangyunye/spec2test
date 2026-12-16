@@ -33,7 +33,6 @@ from devflow.feature_split import (
     skill_dispatch_prefix,
     validate_feature_report,
 )
-from devflow.nodes.feature_split import feature_gate_node, feature_split_node
 from devflow.nodes.provider_nodes import make_test_gen_node
 from devflow.providers import Providers
 from devflow.providers.base import TestGenProvider
@@ -244,97 +243,6 @@ class TestPlanAndSkill:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 2. 节点层：feature_split_node
-# ═══════════════════════════════════════════════════════════════════
-
-class TestFeatureSplitNode:
-    def test_single_mode_passthrough(self, monkeypatch):
-        from devflow.config import settings
-
-        monkeypatch.setattr(settings, "TEST_DESIGN_MODE", "single")
-        assert feature_split_node({"requirement": _req(), "logic_graph": None}) == {}
-
-    def test_features_exist_skip(self, monkeypatch):
-        from devflow.config import settings
-
-        monkeypatch.setattr(settings, "TEST_DESIGN_MODE", "feature")
-        state = {"features": [make_feature("F1", "已有")]}
-        assert feature_split_node(state) == {}
-
-    def test_llm_unavailable_falls_back_to_single(self, monkeypatch):
-        from devflow.config import settings
-        import devflow.nodes.feature_split as node_mod
-
-        monkeypatch.setattr(settings, "TEST_DESIGN_MODE", "feature")
-        async def _none(*a, **k):
-            return None
-        monkeypatch.setattr(node_mod, "llm_split_features", _none)
-        out = feature_split_node({"requirement": _req(), "logic_graph": None})
-        feats = out["features"]
-        assert len(feats) == 1
-        assert "总价计算正确" in feats[0]["acceptance_criteria"]
-        assert "优惠券过期" in feats[0]["edge_cases"]
-
-    def test_code_mode_clusters(self, monkeypatch):
-        from devflow.config import settings
-
-        monkeypatch.setattr(settings, "TEST_DESIGN_MODE", "feature")
-        req = _req(project_root="/tmp/prj")
-        graph = {"nodes": [
-            {"node_id": "n1", "label": "加购", "code_ref": {"file_path": "src/cart.py"}},
-            {"node_id": "n2", "label": "核销", "code_ref": {"file_path": "src/coupon.py"}},
-        ]}
-        out = feature_split_node({"requirement": req, "logic_graph": graph})
-        # 2 个代码聚类功能点 + 未归属准则的 F0 兜底（覆盖自检"必归属"）
-        assert [f["feature_id"] for f in out["features"]][:2] == ["F1", "F2"]
-        assert out["features"][-1]["feature_id"] == F0_ID
-        assert out["feature_questions"]
-
-
-# ═══════════════════════════════════════════════════════════════════
-# 3. 门禁：feature_gate_node
-# ═══════════════════════════════════════════════════════════════════
-
-class TestFeatureGateNode:
-    def test_no_pending_passthrough(self):
-        assert feature_gate_node({"feature_questions": [
-            {"question": "q", "resolved": True}]}) == {}
-        assert feature_gate_node({"feature_questions": [{"assumption": "a"}]}) == {}
-
-    def test_confirm_merges_answers(self, monkeypatch):
-        import devflow.nodes.feature_split as node_mod
-
-        captured: dict = {}
-
-        def fake_interrupt(payload):
-            captured["payload"] = payload
-            return {"decision": "confirm", "answers": {"走哪种优惠叠加？": "叠加使用"}}
-
-        monkeypatch.setattr(node_mod, "interrupt", fake_interrupt)
-        state = {"features": [make_feature("F1", "x")],
-                 "feature_questions": [
-                     {"question": "走哪种优惠叠加？", "options": ["叠加", "互斥"],
-                      "recommended": "互斥", "resolved": False},
-                     {"assumption": "按标准定价", "resolved": True},
-                 ]}
-        out = feature_gate_node(state)
-        qs = out["feature_questions"]
-        assert qs[0]["resolved"] is True and qs[0]["answer"] == "叠加使用"
-        assert captured["payload"]["type"] == "feature_questions"
-        assert captured["payload"]["questions"][0]["question"] == "走哪种优惠叠加？"
-
-    def test_skip_defaults_to_recommended(self, monkeypatch):
-        import devflow.nodes.feature_split as node_mod
-
-        monkeypatch.setattr(node_mod, "interrupt",
-                            lambda payload: {"decision": "skip"})
-        state = {"feature_questions": [
-            {"question": "q", "options": ["a"], "recommended": "a", "resolved": False}]}
-        out = feature_gate_node(state)
-        assert out["feature_questions"][0]["answer"] == "a"
-
-
-# ═══════════════════════════════════════════════════════════════════
 # 4. map-reduce：make_test_gen_node
 # ═══════════════════════════════════════════════════════════════════
 
@@ -534,16 +442,9 @@ class TestMapReduce:
 
 class TestTimetravelAndExport:
     def test_downstream_clears_features(self):
-        # 回退到清单门禁锚点 = 拆分前：features 与问题一起清空（可改功能点重拆）
-        fields_after_route_gate = downstream_fields("checklist_route_gate")
-        assert "features" in fields_after_route_gate
-        assert "feature_questions" in fields_after_route_gate
-        # 回退到拆分锚点 = 保留拆分结果、重走问题门禁（问题原样重放，无重算）
-        after_split = downstream_fields("feature_split")
-        assert "features" not in after_split
-        assert "feature_questions" not in after_split
-        after_gate = downstream_fields("feature_gate")
-        assert "test_report" in after_gate
+        # 回退到清单路由锚点（测试设计前）：features 清空、test_report 重算
+        after_route = downstream_fields("checklist_route_match")
+        assert "test_report" in after_route
 
     def test_export_feature_chapters(self):
         from web.server import _build_export_md
@@ -593,29 +494,3 @@ class TestTimetravelAndExport:
         }
         md = _build_export_md(vals)
         assert "### 2.1 模块甲" in md
-
-
-class TestFeatureIdsRenumbered:
-    @pytest.mark.asyncio
-    async def test_llm_split_features_get_ids_under_limit(self, monkeypatch):
-        """LLM 拆分产出无 feature_id + 未超上限（clamp 直接透传）→ 仍须重编号，
-        否则逐 feature 派发全是 F?（勾选/采纳/回炉都按 id 引用）。"""
-        from devflow.config import settings as _s
-        from devflow.nodes import feature_split as fs_node
-
-        async def fake_split(req, graph, manifest=None):
-            return ([
-                {"feature_id": "", "name": "A", "description": "", "target_modules": ["m"],
-                 "acceptance_criteria": ["c1"], "edge_cases": [], "node_ids": [],
-                 "is_modified": False},
-                {"feature_id": "", "name": "B", "description": "", "target_modules": ["n"],
-                 "acceptance_criteria": ["c2"], "edge_cases": [], "node_ids": [],
-                 "is_modified": False},
-            ], [], [])
-
-        monkeypatch.setattr(fs_node, "llm_split_features", fake_split)
-        monkeypatch.setattr(_s, "TEST_DESIGN_MODE", "feature")
-        state = {"requirement": {"project_context": "p"}, "logic_graph": {}}
-        out = await fs_node._split_async(state)
-        ids = [f["feature_id"] for f in out["features"]]
-        assert ids == ["F1", "F2"]  # 不再是空串/F?

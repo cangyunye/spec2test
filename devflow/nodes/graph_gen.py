@@ -324,16 +324,32 @@ def graph_generate(state: GlobalState) -> dict[str, Any]:
     return asyncio.run(graph_generate_async(state))
 
 
+def pick_graph_type(requirement: dict[str, Any] | None) -> str:
+    """按需求文本自动判定图种类：取规则推荐的首选（flowchart 恒在首位兜底）。"""
+    from ..graph_types import suggest_graph_types
+
+    cands = suggest_graph_types(requirement)
+    for c in cands[1:]:
+        if c.get("recommended"):
+            return normalize_graph_type(c["id"])
+    return normalize_graph_type(cands[0]["id"] if cands else None)
+
+
 async def graph_generate_async(state: GlobalState) -> dict[str, Any]:
-    """异步入口：按 state.graph_type 生成可机读逻辑图。
+    """异步入口：生成可机读逻辑图（种类按需求自动判定，重制图沿用已有种类）。
 
     读取：requirement, code_context, graph_type
-    写入：logic_graph, last_error, last_error_code, last_error_retryable, current_stage
+    写入：logic_graph, graph_type, last_error, last_error_code, last_error_retryable,
+          current_stage
     """
     from ..errors import DevFlowError, wrap_exception
 
-    graph_type = normalize_graph_type(state.get("graph_type"))
     req = state.get("requirement") or {}
+    graph_type = (
+        normalize_graph_type(state.get("graph_type"))
+        if str(state.get("graph_type") or "").strip()
+        else pick_graph_type(req)
+    )
     code_ctx = state.get("code_context") or []
     feedback = (state.get("review_feedback") or "").strip()
     feedback_section = (
@@ -453,6 +469,7 @@ async def graph_generate_async(state: GlobalState) -> dict[str, Any]:
 
     return {
         "logic_graph": logic_graph,
+        "graph_type": graph_type,
         "last_error": None,
         "last_error_code": None,
         "last_error_retryable": None,

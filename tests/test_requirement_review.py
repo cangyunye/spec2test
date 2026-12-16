@@ -277,11 +277,11 @@ class TestExtractionDrivesGate:
         return graph, config
 
     def test_no_inferred_fields_skips_gate(self, monkeypatch):
-        """全部字段有用户原话依据 → 不打断，直接到图种类门。"""
+        """全部字段有用户原话依据 → 不打断，自动放到终审门。"""
         graph, config = self._run(monkeypatch, self._EXTRACT)
         next_nodes = graph.get_state(config).next or ()
         assert "requirement_review" not in next_nodes
-        assert "graph_type_select" in next_nodes
+        assert "review" in next_nodes
         assert graph.get_state(config).values["requirement_confirmed"] is True
 
     def test_inferred_fields_stop_at_gate(self, monkeypatch):
@@ -307,7 +307,7 @@ class TestRouteAndWiring:
             assert "requirement_review" in nodes
             edges = {(e.source, e.target) for e in graph.get_graph().edges}
             assert ("clarify_validate", "requirement_review") in edges
-            assert ("requirement_review", "graph_type_select") in edges
+            assert ("requirement_review", "graph_generate") in edges
             assert ("requirement_review", "__end__") in edges
 
     def test_gate_resume_carries_fields(self):

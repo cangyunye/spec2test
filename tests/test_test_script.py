@@ -207,12 +207,6 @@ class TestTestRunIntegration:
     def _run(self, fake: Any, state: dict[str, Any]) -> dict[str, Any]:
         return make_test_run_node()(state)
 
-    def test_env_skip_means_deliver_only(self, tmp_path):
-        out = self._run(None, _state(tmp_path, env_decision="skip",
-                                     code_apply={"applied": True}))
-        run = out["test_report"]["run"]
-        assert run["executed"] is False and "未确认" in run["skip_reason"]
-
     def test_generated_scripts_take_priority(self, tmp_path, monkeypatch):
         sdir = tmp_path / SCRIPT_DIR
         sdir.mkdir()

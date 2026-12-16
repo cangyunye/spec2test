@@ -40,19 +40,13 @@ NODE_ORDER: tuple[str, ...] = (
     "clarify_validate",
     "clarify_build_question",
     "requirement_review",
-    "graph_type_select",
     "graph_generate",
-    "graph_review",
     "env_check",
-    "env_review",
     "code_search",
     "graph_render",
     "code_gen",
     "apply_code",
     "checklist_route_match",
-    "checklist_route_gate",
-    "feature_split",
-    "feature_gate",
     "test_gen",
     "test_script",
     "test_run",
@@ -61,26 +55,19 @@ NODE_ORDER: tuple[str, ...] = (
 
 # 各节点写入的业务字段（messages / current_stage / retry_count / last_error*
 # 不在此表，回退时统一特判）。requirement / session_title / clarify_mode /
-# env_profile 是跨轮累积量（用户事实），回退不清；env_profile 只清确认标记与
-# 预检报告，让环境门禁在新分支上重新过一遍。
+# env_profile 是跨轮累积量（用户事实），回退不清；只清预检报告，让新分支重跑一次。
 NODE_FIELDS: dict[str, tuple[str, ...]] = {
     "clarify_extract": ("requirement_confirmed", "clarify_mode_prompt",
                         "clarify_round_user_chars", "clarify_round_no_progress"),
     "clarify_validate": ("missing_fields",),
     "requirement_review": ("requirement_confirmed",),
-    "graph_type_select": ("graph_type", "skip_graph"),
-    "graph_generate": ("logic_graph",),
-    "graph_review": ("review_feedback",),
+    "graph_generate": ("logic_graph", "graph_type"),
     "env_check": ("env_preflight",),
-    "env_review": ("env_confirmed", "env_decision", "env_errors"),
     "code_search": ("code_context",),
     "graph_render": ("logic_graph",),          # 渲染后端回填 mermaid，同一字段
     "code_gen": ("code_changes", "test_failure"),
     "apply_code": ("code_apply",),
-    "checklist_route_match": ("checklist_route", "checklist_routed"),
-    "checklist_route_gate": ("checklist_context",),
-    "feature_split": ("features", "feature_questions"),
-    "feature_gate": ("feature_questions",),
+    "checklist_route_match": ("checklist_route", "checklist_routed", "checklist_context"),
     "test_gen": ("test_report",),
     "test_script": ("test_scripts",),
     "test_run": ("test_report", "test_failure"),
@@ -95,13 +82,9 @@ CLEAR_VALUES: dict[str, Any] = {
     "clarify_round_no_progress": False,
     "missing_fields": [],
     "graph_type": None,
-    "skip_graph": False,
     "logic_graph": None,
     "review_feedback": None,
     "env_preflight": None,
-    "env_confirmed": False,
-    "env_decision": None,
-    "env_errors": [],
     "code_context": [],
     "code_changes": [],
     "code_apply": None,
@@ -110,7 +93,6 @@ CLEAR_VALUES: dict[str, Any] = {
     "checklist_routed": False,
     "checklist_context": None,
     "features": [],
-    "feature_questions": [],
     "test_report": None,
     "test_scripts": None,
 }
@@ -122,19 +104,13 @@ STAGE_AT: dict[str, str] = {
     "clarify_validate": "clarify",
     "clarify_build_question": "clarify",
     "requirement_review": "clarify",
-    "graph_type_select": "graph",
     "graph_generate": "graph",
-    "graph_review": "graph",
     "env_check": "search",
-    "env_review": "search",
     "code_search": "search",
     "graph_render": "search",
     "code_gen": "code",
     "apply_code": "test",
     "checklist_route_match": "test",
-    "checklist_route_gate": "test",
-    "feature_split": "test",
-    "feature_gate": "test",
     "test_gen": "test",
     "test_script": "test",
     "test_run": "test",
@@ -164,8 +140,8 @@ def downstream_fields(node: str) -> tuple[str, ...]:
 
     = node 之后节点的产出 − node 及其上游已产出过的字段。同一字段可能两级都写
     （如 logic_graph 由 graph_generate 产出、graph_render 只回填渲染结果），
-    此时回退锚点自身的产出必须保留——清掉它，锚点后的首个节点（如 graph_review）
-    就没有可评审的图了。
+    此时回退锚点自身的产出必须保留——清掉它，锚点后的首个节点（如 graph_render）
+    就没有可用的图了。
     """
     idx = _node_index(node)
     own: dict[str, None] = {}

@@ -15,7 +15,6 @@ const S = {
   mermaidReady: false,
   lastSeq: 0,        // 事件游标：断线重连/换会话回来按此补齐丢失进度
   req: {},           // 当前会话 requirement（含 project_root，TC-CHECKLIST 浏览用）
-  envEdits: {},      // 环境门禁卡片上就地修改的档案字段（点路径 → 值），确认 / 重新预检时提交
   history: [],       // 回退锚点（GET /history，新→旧）
   msgIds: new Set(), // 已渲染的消息 id：compress 截断会整批重发保留消息，据此去重
   pendingEdit: null, // 「编辑重发」流程中：回退完成后放回输入框的原文
@@ -25,10 +24,7 @@ const S = {
   stopped: false,           // 流程被用户终止停在半途（服务端 resumable）：composer 显示「⏵ 继续」
   stopping: false,          // 已请求终止、等 stopped 事件落地的过渡态
   stopSeen: false,          // 本轮 run 收到过 stopped 事件（stream_end 时定性用）
-  hasDocs: false,           // 会话已挂文档目录：不再提示「载入文档集」chip
   noticeIds: new Set(),     // 已渲染的通知 id：实时事件与会话回放各来一份，按 id 去重
-  docChipDismissed: "",     // 用户选「仍按文本发送」时的原文：同文本不再重复弹 chip
-  intaking: false,          // /doc/intake 进行中：挡住重复提交
   lib: { root: "", tree: [], exists: true, search: "",       // TC-CHECKLIST 浏览抽屉数据（/api/library 全量缓存）
          tab: "checklist", cases: [], threads: [], casesRoot: "",
          extract: null },  // 文本提取会话：{cases, srcLabel}（/api/case-library/extract 产出的勾选表格）
@@ -103,7 +99,7 @@ function mdBlock(md) {
 function fmtDur(ms) { return (ms / 1000).toFixed(1) + "s"; }
 function stageName(s) {
   return ({
-    clarify: "需求澄清", doc_review: "文档确认", graph: "逻辑制图", graph_review: "制图评审",
+    clarify: "需求澄清", doc_review: "文档确认", graph: "逻辑制图",
     search: "代码检索", code: "代码生成", test: "测试设计", review: "人工验收", done: "完成",
   })[s] || s;
 }
@@ -146,14 +142,12 @@ function classifyError(text) {
   if (/OUTPUT_FORMAT/i.test(t))
     return { title: "模型输出不符合约定格式", adv: "系统已自动重试；若持续出现，把内容换种说法（分条说明），或在设置里更换模型。" };
   if (/LLM\.|api[_ ]?key|API key|401|Unauthorized|quota|余额/i.test(t))
-    return { title: "LLM 调用失败", adv: "检查 .env 中的 API Key / 额度 / 网络；可运行 `python -m devflow.cli check-providers` 自检。" };
+    return { title: "LLM 调用失败", adv: "检查 .env 中的 Agent / 模型配置；可运行 `devflow check-llm` 自检。" };
   if (/CLARIFY\.LOOP/i.test(t))
     return { title: "澄清轮次用尽", adv: "需求信息长期不完整已终止流程；建议新建会话并在开头给出更完整的需求。" };
   if (/LINT/i.test(t))
     return { title: "生成代码未通过 Lint", adv: "流程会自动重试修复；若多次失败可驳回图后在需求中补充约束。" };
-  if (/CODEGRAPH|index/i.test(t))
-    return { title: "代码索引问题", adv: "CODE_SEARCH=codegraph 时需先在项目根目录执行 `codegraph init` 建索引。" };
-  if (/graph_review|review/i.test(t))
+  if (/review/i.test(t))
     return { title: "评审回退", adv: "", info: true };
   return { title: "节点执行出错", adv: "流程已记录错误并停止；可修复后重试，或新建会话。" };
 }
@@ -204,11 +198,11 @@ async function renderMermaid(el, src) {
 /* ── 步骤条 ──────────────────────────────────────────── */
 
 const STEPS = [
-  ["clarify", "需求澄清"], ["graph", "逻辑制图"], ["graph_review", "制图评审"],
+  ["clarify", "需求澄清"], ["graph", "逻辑制图"],
   ["search", "代码检索"], ["code", "代码生成"], ["test", "测试设计"],
   ["review", "人工验收"], ["done", "完成"],
 ];
-const STAGE_ORDER = { clarify: 0, graph: 1, search: 3, code: 4, test: 5, review: 6, done: 7 };
+const STAGE_ORDER = { clarify: 0, graph: 1, search: 2, code: 3, test: 4, review: 5, done: 6 };
 
 function buildStepper() {
   const nav = $("stepper");
@@ -248,9 +242,7 @@ function setStep(idx, running) {
 }
 function stepIdxForStage(stage) {
   if (stage === "requirement_review") return 1;   // 制图前门禁：停在「逻辑制图」步
-  if (stage === "graph_review") return 2;
-  if (stage === "env_review") return 2;            // 环境门禁在制图评审之后、代码检索之前
-  if (stage === "human_review") return 6;  // 门禁 id（openGate/submitGate 直接传入），漏映射会被兜底回 0
+  if (stage === "human_review") return 5;  // 门禁 id（openGate/submitGate 直接传入），漏映射会被兜底回 0
   if (stage in STAGE_ORDER) return STAGE_ORDER[stage];
   return 0;
 }
@@ -346,74 +338,6 @@ function addNotice(n) {
   addSysLine((n.level === "warn" ? "⚠ " : "ⓘ ") + n.text, n.level === "warn" ? "warn" : "ok");
 }
 
-/* ── 文档路径确认 chip ─────────────────────────────────
-   服务端不再从聊天文本猜「贴路径 = 要载入文档」的意图（旧自动识别已移除）：
-   这里只用一个便宜的启发式提议 chip，载不载由用户点选——误报代价是点一下
-   「仍按文本发送」，不会误伤正文；漏报仍可用 ⇪ 按钮上传文档。 */
-const DOC_EXT_HINT_RE = /\.(md|markdown|txt|docx|json)(?![\w])/i;
-const PATH_START_HINT_RE = /(^|[\s"'“”「『（(])(?:\/|~\/|\.\/|\.\.\/|[A-Za-z]:[\\/]|\\\\)/;
-
-function looksLikePathMention(text) {
-  return DOC_EXT_HINT_RE.test(text) || PATH_START_HINT_RE.test(text);
-}
-
-function updateDocChip() {
-  const text = $("chatInput").value.trim();
-  const show = !!S.tid && !S.hasDocs && !S.running && !S.gate && !S.stopped && !S.intaking
-    && !!text && text !== S.docChipDismissed
-    && looksLikePathMention(text);
-  $("docChip").classList.toggle("hidden", !show);
-}
-
-/* 「载入文档集」：调显式摄入端点；成功后剥掉已处理路径、残余正文按普通消息发送 */
-async function docIntakeFlow() {
-  const text = $("chatInput").value.trim();
-  if (!text || !S.tid || S.running || S.gate || S.stopped || S.intaking) return;
-  S.intaking = true;
-  $("docChip").classList.add("pending");
-  try {
-    const resp = await fetch(`/api/sessions/${S.tid}/doc/intake`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-    });
-    if (resp.status === 409 || resp.status === 422) {
-      let detail = "";
-      try { detail = (await resp.json()).detail || ""; } catch { /* 忽略 */ }
-      toast(resp.status === 409 ? "现在不能载入文档" : "未能载入文档", detail || "服务返回错误", "err");
-      return;  // chip 保留：可改路径重试，或「仍按文本发送」
-    }
-    if (!resp.ok) {
-      toast(`载入失败（HTTP ${resp.status}）`, "服务返回错误", "err");
-      return;
-    }
-    const r = await resp.json();
-    S.hasDocs = true;
-    S.docChipDismissed = "";
-    $("chatInput").value = ""; autoresize();
-    (r.notices || []).forEach(addNotice);
-    toast("已载入文档集", `${(r.summary || {}).docs || 0} 份文档 · ${(r.summary || {}).apis || 0} 接口 · ${(r.summary || {}).models || 0} 模型`);
-    const residual = String(r.residual || "").trim();
-    if (residual) {
-      addUserMsg(residual);
-      setRunning(true);
-      startRun({ op: "message", text: residual });
-    } else if (r.kicked) {
-      // 纯路径消息：服务端已直接启动抽取轮，挂 SSE 接进度即可
-      setRunning(true);
-      attachEvents();
-      addDivider("已载入文档集 · 开始抽取需求", null, true);
-    } else {
-      updateComposer();
-    }
-  } catch (err) {
-    toast("连接中断", "与服务器的通信失败，请检查服务是否在运行", "err");
-  } finally {
-    S.intaking = false;
-    $("docChip").classList.remove("pending");
-    updateDocChip();
-  }
-}
 function addAsk(items) {
   const card = h("div", "ask");
   card.appendChild(h("div", "who", "NEED INPUT · 需要补充"));
@@ -546,8 +470,8 @@ function renderGraphCard(graph) {
   actions.appendChild(miniBtn("1:1", () => { gState = { s: 1, tx: 0, ty: 0 }; gApply($("gCanvas"), $("gZoom")); }, "重置视图"));
   actions.appendChild(miniBtn("⧉ 复制源码", () => copyText(graph.mermaid_source, "Mermaid 源码已复制")));
   actions.appendChild(miniBtn("↓ .mmd", () => download(`logic-${graph.graph_id || S.tid}.mmd`, graph.mermaid_source)));
-  actions.appendChild(miniBtn("⟲ 重制图", () => openRevertForNode("graph_type_select"),
-    "回退到选定图种类的时点（可顺带修改需求），重新生成逻辑图"));
+  actions.appendChild(miniBtn("⟲ 重制图", () => openRevertForNode("requirement_review"),
+    "回退到需求确认的时点（可顺带修改需求），重新生成逻辑图"));
 
   const vp = h("div", "graph-vp");
   const canvas = h("div", "graph-canvas"); canvas.id = "gCanvas";
@@ -737,8 +661,8 @@ function renderTestCard(report) {
   // 补录用例入口：终审门禁待决（评审中）或流程完成后（补录仅影响导出物）
   const canAddCase = S.gate === "human_review" || S.stage === "done";
   const { card, actions } = cardShell(`TEST DESIGN · 测试场景 · ${cases.length}`);
-  actions.appendChild(miniBtn("⟲ 重新设计", () => openRevertForNode("checklist_route_gate"),
-    "回退到清单确认后的时点，重新设计测试用例"));
+  actions.appendChild(miniBtn("⟲ 重新设计", () => openRevertForNode("checklist_route_match"),
+    "回退到清单路由后的时点，重新设计测试用例"));
   if (canAddCase) {
     actions.appendChild(miniBtn("＋ 添加用例", openAddCaseModal,
       "按用例规范补录一条人工用例：表单填写或描述生成，AI 规范化后追加到末尾（编号接续，标记「人工」）"));
@@ -1384,7 +1308,23 @@ function renderExportBar() {
   if (document.querySelector(".exportbar") || !S.tid) return;
   const { card } = cardShell("EXPORT · 导出交付物");
   const bar = h("div", "exportbar");
-  bar.appendChild(h("span", "t", "把本会话全部产物（需求 / 逻辑图 / 变更 / 测试场景）打包带走："));
+  bar.appendChild(h("span", "t", "人读交付文档（老板摘要 / 设计方案 / 测试用例 / 任务清单）+ 机器产物："));
+  const docBtn = (format, label, filename, toastLabel) => miniBtn(label, async () => {
+    const resp = await fetch(`/api/sessions/${S.tid}/export?format=${format}`);
+    if (!resp.ok) { toast("导出失败", (await resp.text()).slice(0, 140), "err"); return; }
+    download(filename, await resp.text(), "text/markdown;charset=utf-8");
+    toast("已导出", toastLabel);
+  }, `下载 ${filename}（Markdown，可编辑后回灌继续执行）`);
+  bar.appendChild(docBtn("summary", "↓ 老板摘要", `SUMMARY-${S.tid}.md`, "老板摘要"));
+  bar.appendChild(docBtn("spec", "↓ 设计方案", `SPEC-${S.tid}.md`, "设计方案"));
+  bar.appendChild(docBtn("cases", "↓ 测试用例", `CASES-${S.tid}.md`, "测试用例"));
+  bar.appendChild(docBtn("tasks", "↓ 任务清单", `TASKS-${S.tid}.md`, "任务清单"));
+  bar.appendChild(miniBtn("↓ 文档包", async () => {
+    const resp = await fetch(`/api/sessions/${S.tid}/export?format=docs`);
+    if (!resp.ok) { toast("导出失败", (await resp.text()).slice(0, 140), "err"); return; }
+    download(`casecraft-docs-${S.tid}.zip`, await resp.blob(), "application/zip");
+    toast("已导出", "交付文档包（含图示）");
+  }, "zip：四份文档 + 图示目录"));
   bar.appendChild(miniBtn("↓ Markdown 汇总", async () => {
     const resp = await fetch(`/api/sessions/${S.tid}/export?format=md`);
     download(`casecraft-${S.tid}.md`, await resp.text(), "text/markdown;charset=utf-8");
@@ -1526,7 +1466,6 @@ function setRunning(on) {
     $("composerTimer").textContent = "";
   }
   updateComposer();
-  updateDocChip();
 }
 
 function onEvent(e) {
@@ -1539,7 +1478,7 @@ function onEvent(e) {
         setStep(stepIdxForStage(e.stage), true);
         addDivider(`进入 ${stageName(e.stage)}`, null, true);
       }
-      if (e.stage === "done" && !S.gate) setStep(7, true);
+      if (e.stage === "done" && !S.gate) setStep(6, true);
       updateComposer();
       break;
     }
@@ -1576,13 +1515,13 @@ function onEvent(e) {
       addAsk(e.missing || e.questions || []);
       break;
     case "provider":
-      // 供应商切换 / 使用 / 停用可见化：失效兜底一目了然，不再只有服务端日志知道
+      // Agent 会话切换 / 使用可见化：哪个执行体在干活一目了然
       if (e.status === "skip") {
-        addSysLine(`↯ 供应商 ${e.provider} ${e.ctx || ""}失败（${e.code}）→ 自动切换下一个`, "warn");
+        addSysLine(`↯ Agent ${e.provider} ${e.ctx || ""}失败（${e.code}）`, "warn");
       } else if (e.status === "disabled") {
-        addSysLine(`⛔ 供应商 ${e.provider} 鉴权失败已停用（${String(e.reason || "").slice(0, 60)}）；检测通过后自动恢复`, "warn");
+        addSysLine(`⛔ Agent ${e.provider} 鉴权失败（${String(e.reason || "").slice(0, 60)}）；重新登录 Agent 后恢复`, "warn");
       } else {
-        addSysLine(`✓ 本次调用由 ${e.provider} · ${e.model} 完成`, "ok");
+        addSysLine(`✓ 本阶段由 ${e.provider} · ${e.model} 完成`, "ok");
       }
       break;
     case "mode_choice":
@@ -1633,11 +1572,7 @@ function onStreamEnd(e) {
   S.stopSeen = false;
   S.stopping = false;
   if (S.gate) {
-    const gateStage = S.gate === "graph_review" ? "graph_review"
-      : S.gate === "env_review" ? "env_review"
-      : S.gate === "graph_type_select" ? "graph"
-      : S.gate === "requirement_review" ? "requirement_review"
-      : S.gate === "checklist_route" || S.gate === "feature_questions" ? "test" : "review";
+    const gateStage = S.gate === "requirement_review" ? "requirement_review" : "review";
     setStep(stepIdxForStage(gateStage), false);
     updateComposer();
   } else if (userStopped) {
@@ -1647,7 +1582,7 @@ function onStreamEnd(e) {
     toast("流程已终止", "进度已保留在断点：可从断点继续，或用「从此重来」换方向");
     updateComposer();
   } else if (S.stage === "done") {
-    setStep(7, false);
+    setStep(6, false);
     addDivider("全流程完成 ✦", "产物可导出");
     toast("全流程完成",
       S.noCode ? "逻辑图与端到端测试用例已就绪，可在导出条打包带走。" : "逻辑图、代码与测试场景已就绪，可在导出条打包带走。");
@@ -1666,29 +1601,14 @@ function onStreamEnd(e) {
 /* ── 门禁 ────────────────────────────────────────────── */
 
 const GATE_META = {
-  requirement_review: { n: 0, tag: "GATE · 需求确认", title: "需求确认：这些字段准确吗？" },
-  graph_type_select: { n: 0, title: "制图前 · 选择逻辑图种类" },
-  graph_review: { n: 1, title: "制图评审：逻辑图与需求对齐了吗？" },
-  env_review: { n: 0, tag: "GATE · 测试环境", title: "测试环境确认：自动化执行条件对了吗？" },
-  human_review: { n: 2, title: "人工验收：产物达到验收标准了吗？" },
-  checklist_route: { n: 0, tag: "GATE · 清单路由", title: "业务清单路由：确认要注入的检查清单" },
-  feature_questions: { n: 0, tag: "GATE · 拆分确认", title: "测试拆分完成：确认功能点与待定问题" },
+  requirement_review: { tag: "GATE 1/2 · 需求确认", title: "需求确认：这些字段准确吗？" },
+  human_review: { tag: "GATE 2/2 · 人工验收", title: "人工验收：产物达到验收标准了吗？" },
 };
 
-/* 门禁弹窗里的「改上游重来」直达按钮（需求确认门禁自带字段编辑，无需回退入口）。
-   target = 回退锚点节点：其后所有产出作废并按新需求重跑——
-   graph_type_select 锚点保留已选图种类，从制图开始重跑。 */
+/* 门禁弹窗里的「改上游重来」直达按钮（需求确认门禁自带字段编辑，无需回退入口）。 */
 const GATE_REEDIT = {
-  graph_type_select: { target: "requirement_review", label: "⟲ 修改需求",
-    title: "回到需求确认刚完成的时点，就地修改需求后重选图种类" },
-  graph_review: { target: "graph_type_select", label: "⟲ 修改需求重制图",
-    title: "回到选定图种类的时点，就地修改需求后重新制图（当前评审与图作废）" },
-  checklist_route: { target: "graph_type_select", label: "⟲ 改需求重制图",
-    title: "需求有变？回到制图前就地改需求，重新制图与测试设计（当前清单确认作废）" },
-  feature_questions: { target: "graph_type_select", label: "⟲ 改需求重跑",
-    title: "需求有变？回到制图前就地改需求，重跑制图、清单与测试设计（当前拆分作废）" },
-  human_review: { target: "graph_type_select", label: "⟲ 改需求重跑",
-    title: "需求有变？回到制图前就地改需求，重跑制图到测试全链路（当前产物作废）" },
+  human_review: { target: "requirement_review", label: "⟲ 改需求重跑",
+    title: "需求有变？回到需求确认的时点就地改需求，重跑制图到测试全链路（当前产物作废）" },
 };
 
 /* 从门禁弹窗发起回退：门禁收起到悬浮签（取消回退时仍可回到决策），
@@ -1712,32 +1632,6 @@ function gateSubText(gate) {
   if (gate === "requirement_review") {
     return "AI 从描述中提炼的字段已标出 · 可直接修改后确认 · 确认后才会进入制图；驳回则先补充需求";
   }
-  if (gate === "graph_type_select") {
-    return S.gatePayload.can_skip
-      ? "选择将决定制图视角与结构化产物形态 · 图画不准也可跳过制图直接设计用例"
-      : "选择将决定制图视角与结构化产物形态 · 选定后本次需求内不再重复询问";
-  }
-  if (gate === "checklist_route") {
-    if (!(S.gatePayload.candidates || []).length) {
-      const n = S.gatePayload.business_count || 0;
-      return n
-        ? `TC-CHECKLIST 有 ${n} 个业务，但都与本需求不匹配 · 可上传清单文档入库，或跳过直接生成`
-        : "TC-CHECKLIST 还是空的 · 可上传清单文档入库，或跳过直接生成用例";
-    }
-    return "AI 已按需求匹配业务清单 · 取消勾选即不加载 · 确认后清单作为用例设计依据";
-  }
-  if (gate === "feature_questions") {
-    return "每个功能点将独立设计用例后合并 · 回答问题可修正拆分方向，跳过则按推荐项执行";
-  }
-  if (gate === "env_review") {
-    return "自动化动手前先确认：平台 / 部署形态 / 操作方式 / 数据库 / 变更范围 / 编码 / 禁止事项"
-      + " · 可直接修改字段，改完可先「重新预检」看结论";
-  }
-  if (gate === "graph_review") {
-    return S.noCode
-      ? "未提供项目代码 · APPROVE 将直接进入端到端测试用例设计"
-      : "REJECT 将回传意见并自动重制图";
-  }
   return S.noCode
     ? "REJECT 将回传意见并重新设计测试用例"
     : "REJECT 将回传意见并回到代码生成";
@@ -1747,8 +1641,8 @@ function openGate(gate, payload) {
   S.gate = gate;
   S.gatePayload = payload || {};
   if (S.gatePayload.mode) S.noCode = S.gatePayload.mode === "no_code";
-  const meta = GATE_META[gate] || { n: "?", title: "确认" };
-  $("gateTag").textContent = meta.tag || (meta.n ? `GATE ${meta.n}/2` : "GATE · 制图选项");
+  const meta = GATE_META[gate] || { tag: "GATE", title: "确认" };
+  $("gateTag").textContent = meta.tag;
   $("gateTitle").textContent = meta.title;
   $("gateSub").textContent = gateSubText(gate);
   $("gateComment").value = "";
@@ -1771,49 +1665,13 @@ function openGate(gate, payload) {
     $("btnApprove").classList.remove("hidden");
     S.rrEdits = {};
     body.appendChild(gateRequirementBody(S.gatePayload));
-  } else if (gate === "graph_type_select") {
-    $("btnReject").classList.add("hidden");
-    $("btnApprove").classList.add("hidden");
-    body.appendChild(gateTypeBody(S.gatePayload));
-  } else if (gate === "checklist_route") {
-    // 清单路由确认：★预选勾选树，「通过」=确认加载所选，「驳回」=跳过注入
-    const cands = S.gatePayload.candidates || [];
-    if (!cands.length) {
-      // 空库 / 无匹配：清单环节不再静默，给出上传入库入口
-      $("btnApprove").textContent = "跳过，直接生成用例";
-      $("btnReject").classList.add("hidden");
-      body.appendChild(gateChecklistEmptyBody(S.gatePayload));
-    } else {
-      S.clSelected = new Set(collectSuggested(cands));
-      $("btnApprove").textContent = `确认加载（${S.clSelected.size}）`;
-      $("btnReject").textContent = "跳过，不注入清单";
-      $("btnApprove").classList.remove("hidden");
-      $("btnReject").classList.remove("hidden");
-      body.appendChild(gateChecklistBody(S.gatePayload));
-    }
-  } else if (gate === "env_review") {
-    // 环境确认：字段可编辑（改完可先重新预检），确认后按档案生成与执行测试；跳过 = 不提供环境信息
-    $("btnApprove").textContent = "确认，按此档案执行";
-    $("btnReject").textContent = "跳过环境确认";
-    $("btnReject").classList.remove("hidden");
-    $("btnApprove").classList.remove("hidden");
-    S.envEdits = {};
-    body.appendChild(gateEnvBody(S.gatePayload));
-  } else if (gate === "feature_questions") {
-    // 拆分问题确认：「确认」= 按所选答案开始逐功能点设计，「跳过」= 全部按推荐项
-    $("btnApprove").textContent = "确认，开始设计";
-    $("btnReject").textContent = "跳过 · 按推荐项继续";
-    $("btnReject").classList.remove("hidden");
-    $("btnApprove").classList.remove("hidden");
-    body.appendChild(gateFeatureQuestionsBody(S.gatePayload));
   } else {
     $("btnReject").textContent = "驳回";
     $("btnApprove").textContent = "通过";
     $("btnReject").classList.remove("hidden");
     $("btnApprove").classList.remove("hidden");
     $("btnGatePeek").classList.remove("hidden");
-    if (gate === "graph_review") body.appendChild(gateGraphBody(S.gatePayload));
-    else body.appendChild(gateReviewBody(S.gatePayload));
+    body.appendChild(gateReviewBody(S.gatePayload));
     if (gate === "human_review") {
       body.appendChild(h("p", "cl-hint",
         "提示：「通过」= 采纳测试卡勾选的用例并登记入用例库（未勾选会先确认，直接通过则不采纳）；"
@@ -1823,80 +1681,11 @@ function openGate(gate, payload) {
 
   $("gateModal").classList.remove("hidden");
   $("gatePill").classList.add("hidden");
-  setStep(stepIdxForStage(gate === "graph_type_select" ? "graph"
-    : gate === "feature_questions" ? "test"
-    : gate === "env_review" ? "env_review" : gate), false);
+  setStep(stepIdxForStage(gate), false);
   // 终审门禁就绪：测试卡按当前状态重画，显出「＋ 添加用例」补录入口
   if (gate === "human_review") refreshTestCard();
   refreshAdoptUI();
   updateComposer();
-}
-
-/* 清单路由：收集 AI 预选（suggested）的 rel_dir（业务 + 子业务一起预选） */
-function collectSuggested(candidates, out = []) {
-  (candidates || []).forEach((c) => {
-    if (c.suggested) out.push(c.rel_dir);
-    collectSuggested(c.children || [], out);
-  });
-  return out;
-}
-
-/* 拆分确认卡（feature_questions 门禁）：功能点概览 + AI 假设 + 待确认问题；
-   问题预选推荐项，可点选改答，未答的问题按 recommended 继续 */
-function gateFeatureQuestionsBody(p) {
-  const wrap = h("div", "rr-wrap");
-  S.fqAnswers = {};
-  const feats = p.features || [];
-  if (feats.length) {
-    const fsec = h("div", "dl-sec");
-    fsec.appendChild(h("h4", null, `功能点拆分（${feats.length} 个）`));
-    const ul = h("ul", "fq-feats");
-    feats.forEach((f) => {
-      const li = h("li", "fq-feat");
-      li.appendChild(h("span", "mono fq-fid", f.feature_id || ""));
-      li.appendChild(h("span", null, " " + (f.name || "")));
-      if (f.description) li.title = f.description;
-      ul.appendChild(li);
-    });
-    fsec.appendChild(ul);
-    wrap.appendChild(fsec);
-  }
-  const assum = (p.assumptions || []).filter(Boolean);
-  if (assum.length) {
-    const aseg = h("div", "dl-sec");
-    aseg.appendChild(h("h4", null, "AI 假设（未确认前按此执行）"));
-    assum.forEach((a) => aseg.appendChild(h("div", "fq-assumption", "· " + a)));
-    wrap.appendChild(aseg);
-  }
-  const qs = p.questions || [];
-  if (qs.length) {
-    const qsec = h("div", "dl-sec");
-    qsec.appendChild(h("h4", null, "待确认问题（不回答按推荐项继续）"));
-    qs.forEach((q, qi) => {
-      const block = h("div", "fq-q");
-      block.appendChild(h("div", "fq-qtext", `${qi + 1}. ${q.question}`));
-      const opts = q.options || [];
-      if (opts.length) {
-        const optWrap = h("div", "fq-opts");
-        opts.forEach((o) => {
-          const isRec = o === q.recommended;
-          const btn = h("button", "fq-opt" + (isRec ? " is-rec" : ""),
-            o + (isRec ? " ★推荐" : ""));
-          btn.onclick = () => {
-            S.fqAnswers[q.question] = o;
-            [...optWrap.children].forEach((c) => c.classList.remove("is-active"));
-            btn.classList.add("is-active");
-          };
-          if (isRec) { btn.classList.add("is-active"); S.fqAnswers[q.question] = o; }
-          optWrap.appendChild(btn);
-        });
-        block.appendChild(optWrap);
-      }
-      qsec.appendChild(block);
-    });
-    wrap.appendChild(qsec);
-  }
-  return wrap;
 }
 
 /* 需求确认卡（制图前门禁）：逐字段可编辑，AI 推断字段高亮；只回传被改动的字段 */
@@ -1962,90 +1751,6 @@ function rrControl(f) {
   return inp;
 }
 
-/* 清单路由确认树：业务/子业务两级勾选，勾业务联动全选子业务 */
-function gateChecklistBody(p) {
-  const wrap = h("div", "cl-route");
-  const root = p.root ? h("div", "cl-root mono", `TC-CHECKLIST：${p.root}`) : null;
-  if (root) wrap.appendChild(root);
-  const list = h("div", "cl-list");
-  (p.candidates || []).forEach((biz) => {
-    list.appendChild(clCheckbox(biz, 0, (on) => {
-      // 业务勾选联动子业务
-      (biz.children || []).forEach((sub) => setClSelected(sub.rel_dir, on));
-    }, p.root));
-    (biz.children || []).forEach((sub) => list.appendChild(clCheckbox(sub, 1, null, p.root)));
-  });
-  wrap.appendChild(list);
-  wrap.appendChild(h("p", "cl-hint", "勾选业务会联动其子业务；可单独取消某个子业务。确认后清单内容将注入测试设计，并在用例卡片标注来源。"));
-  return wrap;
-}
-
-function clCheckbox(node, depth, onChange, libRoot) {
-  const row = h("label", "cl-item" + (depth ? " sub" : ""));
-  const cb = h("input");
-  cb.type = "checkbox";
-  cb.checked = S.clSelected.has(node.rel_dir);
-  cb.dataset.rel = node.rel_dir;
-  cb.onchange = () => {
-    setClSelected(node.rel_dir, cb.checked);
-    if (onChange) onChange(cb.checked);
-    $("btnApprove").textContent = `确认加载（${S.clSelected.size}）`;
-  };
-  row.appendChild(cb);
-  const text = h("span", "cl-text");
-  text.appendChild(h("b", null, node.name || node.rel_dir));
-  text.appendChild(h("span", "cl-dir mono", node.rel_dir));
-  row.appendChild(text);
-  // 👁 预览：确认注入前先看清单内容。label 内的 button 是交互元素，点击不会误触勾选
-  const prev = miniBtn("👁 预览", (e) => {
-    e.stopPropagation();
-    previewGateNode(libRoot, node.rel_dir);
-  }, "预览该业务的清单内容（只读）");
-  prev.style.marginLeft = "auto";
-  row.appendChild(prev);
-  if (node.description) row.appendChild(h("span", "cl-desc", node.description));
-  if (node.reason) row.appendChild(h("span", "cl-reason mono", "↳ " + node.reason));
-  return row;
-}
-
-/* 门禁预览：门禁载荷只有 frontmatter 摘要，正文按需拉单节点视图后弹阅读模态 */
-async function previewGateNode(libRoot, rel) {
-  try {
-    const params = new URLSearchParams({ rel_dir: rel });
-    if (libRoot) params.set("library_root", libRoot);
-    const node = await api("/api/library/node?" + params.toString());
-    openLibReaderNode(node, libRoot);
-  } catch (err) {
-    toast("预览失败", err.message, "err");
-  }
-}
-
-function setClSelected(rel, on) {
-  if (on) S.clSelected.add(rel);
-  else S.clSelected.delete(rel);
-}
-
-/* 清单路由空态（空库/无匹配）：不再静默，给上传入库与库浏览入口 */
-function gateChecklistEmptyBody(p) {
-  const wrap = h("div", "cl-route");
-  if (p.root) wrap.appendChild(h("div", "cl-root mono", `TC-CHECKLIST：${p.root}`));
-  const note = h("div", "cl-empty");
-  note.appendChild(h("p", null, (p.business_count || 0)
-    ? `库中有 ${p.business_count} 个业务类型，但都与当前需求不匹配。`
-    : "TC-CHECKLIST 中还没有业务清单。"));
-  note.appendChild(h("p", null,
-    "有现成的业务检查清单（内部 wiki 页面、验收清单、历史用例文档）？上传后 AI 会按库规范归纳入库，确认后即可注入本单用例设计。"));
-  const actions = h("div", "cl-empty-actions");
-  actions.appendChild(miniBtn("📤 上传清单文档入库", () => openImportModal("gate"), "支持 .md / .txt / .docx"));
-  actions.appendChild(miniBtn("☰ 从用例库沉淀清单", () => openLibraryDrawer("cases"),
-    "从已采纳用例库勾选用例，AI 归纳为清单条目入库"));
-  actions.appendChild(miniBtn("☰ 查看 TC-CHECKLIST", () => openLibraryDrawer(), "浏览当前 TC-CHECKLIST"));
-  note.appendChild(actions);
-  wrap.appendChild(note);
-  wrap.appendChild(h("p", "cl-hint", "跳过也能继续：本轮按常规流程设计用例，跑完后仍可在测试卡上沉淀。"));
-  return wrap;
-}
-
 /* TC-CHECKLIST 浏览抽屉（右侧向左展开）：标题导航 + 关键词检索，点标题进详情阅读模态。
    数据源为非会话接口 /api/library，每次打开重取（沉淀/入库后即是新内容）；
    库根可切换——项目根模式读 <root>/.checklist，库根模式直接指定，都不填 = 全局默认。
@@ -2065,7 +1770,7 @@ async function openLibraryDrawer(tab) {
   // onclick 直绑时首个参数是点击事件，只认字符串页签名
   setLibTab(typeof tab === "string" ? tab : "checklist");
   showLibDrawer();
-  // 首次（输入为空时）预填库根：会话 project_root > 上次使用（与 /library 页共用存储）> 留空（全局默认）
+  // 首次（输入为空时）预填库根：会话 project_root > 上次使用 > 留空（全局默认）
   if (!$("libDrawerRootInput").value.trim()) {
     const sessionRoot = String((S.req || {}).project_root || "").trim();
     $("libDrawerMode").value = sessionRoot ? "project_root"
@@ -2110,7 +1815,7 @@ function flashLibRow(rel) {
   setTimeout(() => btn.classList.remove("lib-item-flash"), 1800);
 }
 
-/* 库根切换加载：Enter / 切类型触发；用户显式操作才写入记忆（与 /library 页共用 df-lib-*） */
+/* 库根切换加载：Enter / 切类型触发；用户显式操作才写入记忆（df-lib-*） */
 async function loadLibraryDrawer() {
   const body = $("libDrawerBody");
   const mode = $("libDrawerMode").value;
@@ -2615,13 +2320,13 @@ function openLibReaderAt(rel, secIdx, itemIdx) {
 
 /* 详情阅读模态：scenario 路由标签 + checklist 分节条目（P0-P2 徽标），
    usage / 描述走 mdBlock / mdInline 轻量 markdown 渲染（先转义再注入受控标签）。
-   node 可来自抽屉缓存（S.lib.tree）或门禁预览的按需拉取；libRoot 用于「完整清单页」深链。 */
+   node 可来自抽屉缓存（S.lib.tree）或门禁预览的按需拉取。 */
 function openLibReader(rel) {
   const node = (S.lib.tree || []).flatMap((b) => [b, ...(b.children || [])]).find((n) => n.rel_dir === rel);
   if (node) openLibReaderNode(node);
 }
 
-function openLibReaderNode(node, libRoot) {
+function openLibReaderNode(node) {
   $("libReaderTitle").textContent = node.name || node.rel_dir;
   $("libReaderSub").textContent = node.has_checklist
     ? `${node.rel_dir} · ${node.item_count} 条检查点`
@@ -2629,8 +2334,6 @@ function openLibReaderNode(node, libRoot) {
   const body = $("libraryBody");
   body.innerHTML = "";
   body.appendChild(libReaderArticle(node));
-  $("libReaderFullLink").href = "/library?library_root="
-    + encodeURIComponent(libRoot ?? S.lib.root ?? "");
   $("libraryModal").classList.remove("hidden");
 }
 
@@ -2689,114 +2392,6 @@ function libReaderSection(sec) {
   return wrap;
 }
 
-/* 图种类选择卡：候选 + 推荐/推断标记，点卡片即选定并继续制图 */
-function gateTypeBody(p) {
-  const wrap = h("div", "gt-list");
-  const req = p.requirement_context || "";
-  if (req) {
-    const ctx = h("div", "gt-ctx", `需求背景：${req.slice(0, 80)}${req.length > 80 ? "…" : ""}`);
-    wrap.appendChild(ctx);
-  }
-  (p.candidates || []).forEach((c) => {
-    const b = h("button", "gt-card" + (c.recommended ? " recommended" : ""));
-    const head = h("div", "gt-head");
-    head.appendChild(h("span", "gt-icon mono", GRAPH_TYPE_ICONS[c.id] || "▪"));
-    head.appendChild(h("span", "gt-label", c.label || c.id));
-    if (c.recommended) {
-      head.appendChild(h("span", "gt-badge", c.id === "flowchart" ? "默认" : "推荐"));
-    }
-    b.appendChild(head);
-    b.appendChild(h("div", "gt-desc", c.desc || ""));
-    if (c.reason && c.id !== "flowchart") {
-      b.appendChild(h("div", "gt-reason mono", "↳ " + c.reason));
-    }
-    b.onclick = () => pickGraphType(c.id, c.label || c.id);
-    wrap.appendChild(b);
-  });
-  // 跳过制图（仅需求模式；代码模式下游消费图结构，服务端不下发 can_skip）：
-  // 图只是设计参考，画不准时不必卡在制图上——直接进清单路由与用例设计
-  if (p.can_skip) {
-    const skip = h("button", "gt-card gt-skip");
-    const head = h("div", "gt-head");
-    head.appendChild(h("span", "gt-icon mono", "⏭"));
-    head.appendChild(h("span", "gt-label", "跳过制图，直接设计用例"));
-    skip.appendChild(head);
-    skip.appendChild(h("div", "gt-desc", "不生成逻辑图，需求确认后直接进入清单路由与端到端测试用例设计（本轮不再有制图评审门）"));
-    skip.onclick = () => skipGraphType();
-    wrap.appendChild(skip);
-  }
-  return wrap;
-}
-
-function pickGraphType(typeId, label) {
-  if (!S.gate || S.running) return;
-  $("gateModal").classList.add("hidden");
-  $("gatePill").classList.add("hidden");
-  S.gate = null;
-  addDivider(`已选图种类 · ${label}`, typeId, true);
-  setStep(1, true);
-  setRunning(true);
-  startRun({ op: "gate", decision: typeId, comment: "" });
-  toast("图种类已选定", `开始按「${label}」制图`);
-}
-
-function skipGraphType() {
-  if (!S.gate || S.running) return;
-  $("gateModal").classList.add("hidden");
-  $("gatePill").classList.add("hidden");
-  S.gate = null;
-  addDivider("已跳过制图 · 直接设计用例", null, true);
-  setStep(1, true);
-  setRunning(true);
-  startRun({ op: "gate", decision: "skip", comment: "" });
-  toast("已跳过制图", "需求清单将直接作为用例设计依据");
-}
-
-function gateGraphBody(p) {
-  const grid = h("div", "g-grid");
-  // 左：需求对照
-  const left = h("div", "g-req");
-  left.appendChild(h("h4", null, "需求对照"));
-  const dl = h("div", "g-dl");
-  const row = (k, vals) => {
-    const d = h("div");
-    d.appendChild(h("dt", null, k));
-    const dd = h("dd");
-    (vals.length ? vals : ["—"]).forEach((v) => dd.appendChild(h("span", "li", v)));
-    d.appendChild(dd);
-    return d;
-  };
-  const req = p.requirement || {};
-  dl.appendChild(row("项目背景", req.project_context ? [req.project_context] : []));
-  dl.appendChild(row("目标模块", req.target_modules || []));
-  dl.appendChild(row("边界场景", req.edge_cases || []));
-  dl.appendChild(row("验收标准", req.acceptance_criteria || []));
-  dl.appendChild(row("图规模", [`${p.node_count ?? "?"} 节点 · ${p.edge_count ?? "?"} 边 · 改动 ${p.modified_count ?? "?"}`]));
-  left.appendChild(dl);
-  grid.appendChild(left);
-  // 右：图预览
-  const right = h("div", "g-sec");
-  right.appendChild(h("h4", null, "逻辑图预览"));
-  const prev = h("div", "g-preview");
-  const canvas = h("div", "graph-canvas");
-  const mEl = h("div", "mermaid");
-  canvas.appendChild(mEl);
-  prev.appendChild(canvas);
-  prev.appendChild(h("span", "g-preview-tip", "点击节点可查看详情（主视图）"));
-  right.appendChild(prev);
-  grid.appendChild(right);
-  setTimeout(() => renderGraphInto(mEl, p.mermaid_source || p.summary || "", null), 30);
-
-  // 预览里也可点节点看信息
-  mEl.addEventListener("click", (e) => {
-    const g = e.target.closest("g.node");
-    if (!g) return;
-    const node = (p.nodes || []).find((n) => n.node_id === g.id);
-    if (node) toast(node.label, `${node.node_type || ""} · ${node.is_modified ? "本次修改" : "复用"}${node.code_ref?.file_path ? " · " + node.code_ref.file_path : ""}`);
-  });
-  return grid;
-}
-
 function gateReviewBody(p) {
   const wrap = h("div");
   const ts = p.test_summary || {};
@@ -2851,12 +2446,7 @@ function gateReviewBody(p) {
 function closeGateToPeek() {
   $("gateModal").classList.add("hidden");
   $("gatePillText").textContent =
-    S.gate === "requirement_review" ? "需求确认待决策" :
-    S.gate === "graph_type_select" ? "图种类待选择" :
-    S.gate === "checklist_route" ? "清单路由待确认" :
-    S.gate === "feature_questions" ? "拆分确认待决策" :
-    S.gate === "env_review" ? "测试环境待确认" :
-    S.gate === "graph_review" ? "制图评审待决策" : "人工验收待决策";
+    S.gate === "requirement_review" ? "需求确认待决策" : "人工验收待决策";
   $("gatePill").classList.remove("hidden");
 }
 function reopenGate() {
@@ -2877,38 +2467,16 @@ function submitGate(decision, comment) {
     if (!go) return;
   }
   const gate = S.gate;
-  const isRoute = gate === "checklist_route";
   const isReqReview = gate === "requirement_review";
-  const isFq = gate === "feature_questions";
-  const isEnv = gate === "env_review";
-  // 拆分确认门禁：approve/reject 映射为 confirm/skip，携带问题答案（未答按推荐项）
-  const fqDecision = isFq ? (decision === "approve" ? "confirm" : "skip") : null;
-  const fqAnswers = isFq ? (S.fqAnswers || {}) : null;
-  // 清单路由门禁：approve/reject 映射为 confirm/skip，携带勾选的业务路径；
-  // 空态（空库/无匹配）卡上「跳过，直接生成用例」也映射为 skip
-  const routeEmpty = isRoute && !(S.gatePayload.candidates || []).length;
-  const routeDecision = isRoute ? (decision === "approve" && !routeEmpty ? "confirm" : "skip") : null;
-  const selected = isRoute ? [...(S.clSelected || [])].join(",") : "";
   // 需求确认门禁：approve/reject 映射为 confirm/reject，携带就地修改的字段
   const reqEdits = isReqReview ? (S.rrEdits || {}) : {};
   const editCount = Object.keys(reqEdits).length;
   const fields = editCount ? JSON.stringify(reqEdits) : "";
-  // 环境门禁：approve/reject 映射为 confirm/skip，携带就地修改的档案字段
-  const envEdits = isEnv ? (S.envEdits || {}) : {};
-  const envEditCount = Object.keys(envEdits).length;
-  const envFields = envEditCount ? JSON.stringify(envEdits) : "";
   $("gateModal").classList.add("hidden");
   $("gatePill").classList.add("hidden");
   S.gate = null;
   refreshAdoptUI();
-  if (isRoute) {
-    const n = routeDecision === "confirm" ? (S.clSelected || []).length : 0;
-    addDivider(
-      routeDecision === "confirm" ? `清单已确认 · 注入 ${n} 项`
-        : routeEmpty ? "TC-CHECKLIST 暂无匹配 · 已跳过注入" : "已跳过清单注入",
-      null, true,
-    );
-  } else if (isReqReview) {
+  if (isReqReview) {
     if (decision === "approve") {
       addDivider(
         editCount ? `需求已确认 · 修改 ${editCount} 个字段` : "需求已确认 · 进入制图",
@@ -2917,200 +2485,32 @@ function submitGate(decision, comment) {
     } else {
       addDivider("需求未确认 · 退回补充", comment ? `「${comment.slice(0, 40)}」` : null, true);
     }
-  } else if (isEnv) {
-    addDivider(
-      decision === "approve"
-        ? (envEditCount ? `测试环境已确认 · 修改 ${envEditCount} 个字段` : "测试环境已确认 · 按预检结论执行")
-        : "已跳过环境确认 · 按现有信息继续（预检结论仅供参考）",
-      envEditCount ? envEdits : null, true,
-    );
-  } else if (isFq) {
-    const answered = Object.keys(fqAnswers || {}).length;
-    addDivider(
-      decision === "approve" ? `拆分已确认 · 回答 ${answered} 个问题`
-        : "拆分确认已跳过 · 按推荐项执行",
-      null, true,
-    );
+  } else if (gate === "human_review" && decision === "approve") {
+    // 终审直接通过（确认放弃采纳）：之后也弹沉淀建议（无预勾选 = 全部用例）
+    S.pendingDistill = [];
+    addDivider("评审通过 · 未做采纳（用例未登记入用例库，可用「☰ 沉淀」归纳入库）", null, true);
   } else {
-    if (gate === "human_review" && decision === "approve") {
-      // 终审直接通过（确认放弃采纳）：之后也弹沉淀建议（无预勾选 = 全部用例）
-      S.pendingDistill = [];
-      addDivider("评审通过 · 未做采纳（用例未登记入用例库，可用「☰ 沉淀」归纳入库）", null, true);
-    } else {
-      addDivider(decision === "approve" ? "评审通过 · 继续推进" : "已驳回 · 意见回传",
-        comment ? `「${comment.slice(0, 40)}${comment.length > 40 ? "…" : ""}」` : null, true);
-    }
+    addDivider(decision === "approve" ? "评审通过 · 继续推进" : "已驳回 · 意见回传",
+      comment ? `「${comment.slice(0, 40)}${comment.length > 40 ? "…" : ""}」` : null, true);
   }
   if (decision === "approve") setStep(stepIdxForStage(gate) + 1, true);
   setRunning(true);
-  startRun(isRoute
-    ? { op: "gate", decision: routeDecision, comment: "", selected }
-    : isReqReview
-      ? { op: "gate", decision: decision === "approve" ? "confirm" : "reject", comment: comment || "", fields }
-      : isFq
-        ? { op: "gate", decision: fqDecision, comment: "", answers: fqAnswers }
-        : isEnv
-          ? { op: "gate", decision: decision === "approve" ? "confirm" : "skip", comment: "", fields: envFields }
-          : { op: "gate", decision, comment: comment || "" });
+  startRun(isReqReview
+    ? { op: "gate", decision: decision === "approve" ? "confirm" : "reject", comment: comment || "", fields }
+    : { op: "gate", decision, comment: comment || "" });
   toast(
-    isRoute ? (routeDecision === "confirm" ? "清单已加载" : "已跳过清单")
-      : isReqReview ? (decision === "approve"
-        ? (editCount ? `已确认并按修改后的清单制图（${editCount} 项）` : "需求已确认，开始制图")
-        : "需求已退回，请补充后继续")
-      : isFq ? (decision === "approve" ? "拆分已确认，开始逐功能点设计" : "已跳过确认，按推荐项继续")
-        : isEnv ? (decision === "approve"
-          ? (envEditCount ? `已按修改后的档案执行（${envEditCount} 项）` : "环境已确认，开始指导测试")
-          : "已跳过环境确认")
-          : decision === "approve" ? "已通过" : "意见已回传",
-    isRoute ? (routeDecision === "confirm" ? "业务检查清单将作为用例设计依据" : "按常规流程设计用例")
-      : isReqReview ? (decision === "approve" ? "确认内容将作为制图与用例设计依据" : "补充需求后会重新澄清并再次请你确认")
-      : isFq ? "回答结果将注入各功能点的用例设计"
-        : decision === "approve" ? "流程继续推进" : "正在按意见重新执行",
+    isReqReview ? (decision === "approve"
+      ? (editCount ? `已确认并按修改后的清单制图（${editCount} 项）` : "需求已确认，开始制图")
+      : "需求已退回，请补充后继续")
+      : decision === "approve" ? "已通过" : "意见已回传",
+    isReqReview ? (decision === "approve" ? "确认内容将作为制图与用例设计依据" : "补充需求后会重新澄清并再次请你确认")
+      : decision === "approve" ? "流程继续推进" : "正在按意见重新执行",
   );
 }
 
-/* ── 测试环境门禁（env_review）──────────────────────── */
+/* ── 测试环境档案卡（只读展示）──────────────────────── */
 
 const ENV_STATUS_ICONS = { ok: "✓", warn: "⚠", fail: "✕", skip: "—", unknown: "?" };
-
-/* 环境确认卡：预检报告（工具 / 编码 / 变更范围 / 可达性）+ 可编辑档案字段 +
-   常见禁止事项一键采纳 + 「重新预检」。字段改动进 S.envEdits，确认 / 重新预检时提交 */
-function gateEnvBody(p) {
-  const wrap = h("div", "env-wrap");
-  const errors = p.errors || [];
-  if (errors.length) {
-    wrap.appendChild(h("p", "rr-hint env-err", "上次修改有误（改对后再确认）：" + errors.join("；")));
-  }
-  const auto = p.automation || {};
-  wrap.appendChild(h("div", "env-mode",
-    `自动化模式：${auto.label || "—"}——${auto.reason || ""}`
-    + (auto.executable ? "" : "（本轮不自动执行，只产出用例 / 脚本）")));
-  const pre = p.preflight;
-  if (pre && (pre.checks || []).length) {
-    const sec = h("div", "env-pre");
-    const counts = pre.counts || {};
-    sec.appendChild(h("div", "env-sum",
-      `${pre.summary || "环境预检"}（通过 ${counts.ok || 0} · 警告 ${counts.warn || 0} · `
-      + `未通过 ${counts.fail || 0}${counts.unknown ? " · 待目标机确认 " + counts.unknown : ""}）`));
-    const list = h("div", "env-check-list");
-    (pre.checks || []).forEach((c) => {
-      const row = h("div", "env-check " + (c.status || ""));
-      row.appendChild(h("span", "env-ico", ENV_STATUS_ICONS[c.status] || "·"));
-      const body = h("div", "env-check-body");
-      body.appendChild(h("span", "env-check-label", c.label || c.id));
-      body.appendChild(h("span", "env-check-detail", c.detail || ""));
-      if (c.hint) body.appendChild(h("span", "env-check-hint", "↳ " + c.hint));
-      row.appendChild(body);
-      list.appendChild(row);
-    });
-    sec.appendChild(list);
-    wrap.appendChild(sec);
-  } else {
-    wrap.appendChild(h("p", "cl-hint", "本轮没有执行环境预检（会话没有可预检的执行条件）。"));
-  }
-  const list = h("div", "rr-list env-fields");
-  (p.fields || []).forEach((f) => {
-    const row = h("div", "rr-row" + (f.auto ? " inferred" : ""));
-    const head = h("div", "rr-head");
-    head.appendChild(h("span", "rr-label", f.label || f.key));
-    if (f.auto) head.appendChild(h("span", "rr-badge", "自动探测"));
-    head.appendChild(h("span", "rr-key mono", f.key));
-    row.appendChild(head);
-    row.appendChild(envControl(f));
-    list.appendChild(row);
-  });
-  wrap.appendChild(list);
-  const sugs = p.suggestions || [];
-  if (sugs.length) {
-    const sug = h("div", "env-sug");
-    sug.appendChild(h("div", "env-sug-title", "常见约束（点一下加入禁止事项 / 禁止调用工具）"));
-    sugs.slice(0, 5).forEach((s0) => {
-      const b = h("button", "env-sug-btn", s0.text);
-      b.type = "button";
-      b.onclick = () => {
-        addEnvLines("prohibitions", [s0.text]);
-        if ((s0.banned_tools || []).length) addEnvLines("banned_tools", s0.banned_tools);
-        b.disabled = true;
-        b.classList.add("is-adopted");
-      };
-      sug.appendChild(b);
-    });
-    wrap.appendChild(sug);
-  }
-  const re = h("button", "btn ghost env-recheck", "⟳ 重新预检（按当前修改）");
-  re.type = "button";
-  re.onclick = submitEnvRecheck;
-  wrap.appendChild(re);
-  wrap.appendChild(h("p", "rr-hint",
-    "标「自动探测」的是按项目自动填充的，请核对；修改后点「确认，按此档案执行」，"
-    + "或先「重新预检」看结论。编码项决定落盘与测试输出怎么解码（GBK 环境务必确认）。"));
-  return wrap;
-}
-
-/* 档案字段控件：select 单选 / textarea（text / list 每行一项 / kvlist k=v 行 / kv KEY=VALUE）*/
-function envControl(f) {
-  const kind = f.kind || "str";
-  const norm = () => (kind === "list" ? (Array.isArray(f.value) ? f.value : [])
-    : (f.value == null ? "" : String(f.value)));
-  const push = (v) => {
-    if (JSON.stringify(v) === JSON.stringify(norm())) delete S.envEdits[f.key];
-    else S.envEdits[f.key] = v;
-  };
-  if (kind === "select") {
-    const sel = h("select", "rr-input");
-    const empty = new Option(kind === "encoding" ? "（自动探测）" : "（未确认）", "");
-    sel.appendChild(empty);
-    (f.options || []).forEach((o) => {
-      const opt = new Option(o.label, o.value);
-      if (o.value === norm()) opt.selected = true;
-      sel.appendChild(opt);
-    });
-    sel.onchange = () => push(sel.value);
-    return sel;
-  }
-  if (kind === "list" || kind === "kvlist" || kind === "kv" || kind === "text") {
-    const ta = h("textarea", "rr-input");
-    const text = kind === "list" ? norm().join("\n") : norm();
-    ta.value = text;
-    ta.rows = kind === "text" ? 3 : Math.min(8, Math.max(2, text.split("\n").length || 2));
-    ta.placeholder = f.hint || "";
-    if (kind === "kvlist" || kind === "kv") ta.dataset.envkey = f.key;
-    ta.oninput = () => push(kind === "list"
-      ? ta.value.split("\n").map((x) => x.trim()).filter(Boolean)
-      : ta.value);
-    return ta;
-  }
-  const inp = h("input", "rr-input");
-  inp.type = "text";
-  inp.value = norm();
-  inp.placeholder = f.hint || "";
-  inp.oninput = () => push(inp.value);
-  return inp;
-}
-
-/* 建议按钮 → 往对应 textarea 追加行（去重），并触发 input 把改动记进 S.envEdits */
-function addEnvLines(key, lines) {
-  const ta = $("gateBody").querySelector(`textarea[data-envkey="${key}"]`);
-  if (!ta) return;
-  const cur = ta.value.split("\n").map((x) => x.trim()).filter(Boolean);
-  lines.forEach((ln) => { if (!cur.includes(ln)) cur.push(ln); });
-  ta.value = cur.join("\n");
-  ta.dispatchEvent(new Event("input"));
-}
-
-/* 「重新预检」：把当前修改提交给服务端 → 回 env_check 重跑预检 → 带着新报告再弹本卡 */
-function submitEnvRecheck() {
-  if (S.gate !== "env_review" || S.running) return;
-  const edits = S.envEdits || {};
-  const fields = Object.keys(edits).length ? JSON.stringify(edits) : "";
-  $("gateModal").classList.add("hidden");
-  $("gatePill").classList.add("hidden");
-  S.gate = null;
-  addDivider("按修改重新预检测试环境", Object.keys(edits).length ? edits : null, true);
-  setRunning(true);
-  startRun({ op: "gate", decision: "recheck", comment: "", fields });
-  toast("正在重新预检", "按你修改后的档案重跑工具 / 编码 / 变更范围 / 可达性检查");
-}
 
 /* 测试环境档案卡（对话流里持久展示）：模式 / 编码 / 预检未通过项 / 档案要点 */
 function renderEnvCard(payload) {
@@ -3395,146 +2795,6 @@ async function commitDistill() {
   }
 }
 
-/* ── 上传清单文档入库（wiki / 验收清单 / 用例文档 → 按库规范归纳）── */
-
-async function openImportModal(from) {
-  if (!S.tid) return;
-  const treeData = await fetchChecklistTree();
-  S.import = { from, preview: null, formEl: null, prevEl: null, file: null,
-    tree: treeData.tree, root: treeData.root };
-  buildImportBody();
-  $("importModal").classList.remove("hidden");
-}
-
-function closeImportModal() {
-  $("importModal").classList.add("hidden");
-  S.import = null;
-}
-
-function buildImportBody() {
-  const d = S.import;
-  const body = $("importBody");
-  body.innerHTML = "";
-  d.formEl = importFormEl();
-  d.prevEl = h("div");
-  d.prevEl.classList.add("hidden");
-  body.append(d.formEl, d.prevEl);
-  importShowForm(true);
-}
-
-function importShowForm(form) {
-  const d = S.import;
-  d.formEl.classList.toggle("hidden", !form);
-  d.prevEl.classList.toggle("hidden", form);
-  $("btnImportGen").classList.toggle("hidden", !form);
-  $("btnImportBack").classList.toggle("hidden", form);
-  $("btnImportCommit").classList.toggle("hidden", form || !d.preview);
-  $("importHint").textContent = "";
-}
-
-function importFormEl() {
-  const d = S.import;
-  const wrap = h("div", "dl-form");
-  const { bizSec } = bizSectionEl(d.tree, d.root);
-  wrap.appendChild(bizSec);
-
-  // ── 来源文档 ──
-  const fileSec = h("div", "dl-sec");
-  fileSec.appendChild(h("h4", null, "清单来源文档"));
-  const drop = h("div", "im-drop");
-  const fileIn = h("input");
-  fileIn.type = "file";
-  fileIn.accept = ".md,.txt,.docx";
-  fileIn.hidden = true;
-  const fileName = h("span", "im-file mono", "点击选择或拖入文件（.md / .txt / .docx，≤5MB）");
-  const pick = (f) => { d.file = f; fileName.textContent = `📄 ${f.name}（${Math.ceil(f.size / 1024)}KB）`; };
-  drop.append(fileName, fileIn);
-  drop.onclick = () => fileIn.click();
-  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
-  drop.ondragleave = () => drop.classList.remove("over");
-  drop.ondrop = (e) => {
-    e.preventDefault(); drop.classList.remove("over");
-    if (e.dataTransfer.files.length) pick(e.dataTransfer.files[0]);
-  };
-  fileIn.onchange = () => { if (fileIn.files.length) pick(fileIn.files[0]); };
-  fileSec.appendChild(drop);
-  wrap.appendChild(fileSec);
-  wrap.appendChild(h("p", "cl-hint",
-    "AI 只提取文档中「可作为测试检查点」的业务规则，按库规范（8 分节 + 优先级）归纳；预览确认后才写库。"));
-  return wrap;
-}
-
-async function genImport() {
-  const d = S.import;
-  const biz = collectBusiness(d.tree, d.formEl);
-  if (biz.err) { $("importHint").textContent = biz.err; return; }
-  if (!d.file) { $("importHint").textContent = "请先选择清单来源文档"; return; }
-  const btn = $("btnImportGen");
-  btn.disabled = true;
-  btn.textContent = "✦ 解析中…";
-  $("importHint").textContent = "";
-  try {
-    const fd = new FormData();
-    fd.append("file", d.file);
-    fd.append("rel_dir", biz.business.rel_dir);
-    fd.append("name", biz.business.name || "");
-    fd.append("description", biz.business.description || "");
-    const preview = await api(`/api/sessions/${S.tid}/checklist/import`, { method: "POST", body: fd });
-    d.preview = preview;
-    renderDistillPreviewInto(d.prevEl, preview);
-    importShowForm(false);
-  } catch (err) {
-    $("importHint").textContent = "解析失败：" + err.message;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "✦ 解析预览";
-  }
-}
-
-async function commitImport() {
-  const d = S.import;
-  if (!d?.preview) return;
-  const btn = $("btnImportCommit");
-  btn.disabled = true;
-  try {
-    await commitPreview("importHint", d.preview);
-    toast("清单文档已入库", `${d.preview.rel_dir}/checklist.md（溯源 import:${d.file?.name || ""}）`, null,
-      { label: "☰ 查看", onClick: () => openLibraryDrawerAt(d.preview.rel_dir) });
-    const rel = d.preview.rel_dir;
-    const from = d.from;
-    closeImportModal();
-    if (from === "gate" && S.gate === "checklist_route") await mergeImportIntoGate(rel);
-  } catch (err) {
-    $("importHint").textContent = "写入失败：" + err.message;
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-/* 门禁里导入成功后：把新业务并入路由候选树并预选，用户确认即注入本单 */
-async function mergeImportIntoGate(preselectRel) {
-  try {
-    const data = await api(`/api/sessions/${S.tid}/checklist-tree`);
-    const mark = (n) => ({ ...n, suggested: n.rel_dir === preselectRel, children: undefined });
-    const tree = data.tree || [];
-    const existing = S.gatePayload.candidates || [];
-    const existRels = new Set(existing.map((c) => c.rel_dir));
-    const imported = tree.find((b) => b.rel_dir === preselectRel
-      || (b.children || []).some((s) => s.rel_dir === preselectRel));
-    if (imported && !existRels.has(imported.rel_dir)) {
-      existing.push({
-        rel_dir: imported.rel_dir, name: imported.name, description: imported.description,
-        suggested: true, reason: "刚从文档导入",
-        children: (imported.children || []).map(mark),
-      });
-    }
-    S.gatePayload.candidates = existing;
-    S.gatePayload.status = "matched";
-    openGate("checklist_route", S.gatePayload);
-    toast("已并入当前清单路由", "确认勾选后即可注入本单用例设计");
-  } catch { /* 刷新失败不阻塞：用户仍可跳过 */ }
-}
-
 /* ── 手写 Checklist 入库（AI 规范化 + 去重）──────────── */
 
 async function openManualModal() {
@@ -3693,12 +2953,9 @@ async function openSession(tid) {
     S.pendingDistill = null;
     S.distillPromptEl = null;
     S.noticeIds = new Set();
-    S.docChipDismissed = "";
-    S.intaking = false;
     S.lastSeq = Number(snap.last_seq || 0);
     const vals = snap.values || {};
     S.req = vals.requirement || {};
-    S.hasDocs = !!vals.doc_manifest;
     // 先定模式与阶段：产物卡渲染依赖（测试卡的「＋ 添加用例」按阶段显隐）
     S.noCode = reqNoCode(vals.requirement);
     S.stage = snap.stage || "clarify";
@@ -3724,7 +2981,7 @@ async function openSession(tid) {
     }
     // 画步骤条（模式与阶段已在回放前定好）
     setStep(stepIdxForStage(S.stage), false);
-    if (S.stage === "done" && !(snap.next || []).length) setStep(7, false);
+    if (S.stage === "done" && !(snap.next || []).length) setStep(6, false);
     // 挂起的门禁
     const next = snap.next || [];
     if (next.includes("requirement_review")) {
@@ -3733,38 +2990,6 @@ async function openSession(tid) {
         const r = await api(`/api/sessions/${tid}/requirement-review`);
         if (r.pending) openGate("requirement_review", r);
       } catch { /* 载荷重算失败不阻塞会话打开 */ }
-    } else if (next.includes("graph_type_select")) {
-      // 图种类选择门禁：候选由服务端按同一套规则推断重算（interrupt 载荷不落 checkpoint）
-      try {
-        const cand = await api(`/api/sessions/${tid}/graph-type-candidates`);
-        if (cand.pending) openGate("graph_type_select", cand);
-      } catch { /* 恢复候选失败不阻塞会话打开 */ }
-    } else if (next.includes("env_review")) {
-      // 测试环境确认门禁：载荷由服务端按 state 重算（预检报告已落 checkpoint）
-      try {
-        const r = await api(`/api/sessions/${tid}/env-review`);
-        if (r.pending) openGate("env_review", r);
-      } catch { /* 载荷重算失败不阻塞会话打开 */ }
-    } else if (next.includes("checklist_route_gate")) {
-      // 清单路由确认门禁：候选树已由 match 节点落 checkpoint，恢复端点直接回放
-      try {
-        const cand = await api(`/api/sessions/${tid}/checklist-candidates`);
-        if (cand.pending) openGate("checklist_route", cand);
-      } catch { /* 恢复候选失败不阻塞会话打开 */ }
-    } else if (next.includes("graph_review")) {
-      const g = vals.logic_graph || {};
-      const req = vals.requirement || {};
-      openGate("graph_review", {
-        mode: S.noCode ? "no_code" : "with_code",
-        mermaid_source: g.mermaid_source || "",
-        nodes: (g.nodes || []).map((n) => ({ node_id: n.node_id, label: n.label, node_type: n.node_type, is_modified: !!n.is_modified, code_ref: n.code_ref })),
-        node_count: (g.nodes || []).length, edge_count: (g.edges || []).length,
-        modified_count: (g.nodes || []).filter((n) => n.is_modified).length,
-        requirement: {
-          project_context: req.project_context || "", target_modules: req.target_modules || [],
-          edge_cases: req.edge_cases || [], acceptance_criteria: req.acceptance_criteria || [],
-        },
-      });
     } else if (next.includes("review")) {
       const run = (vals.test_report || {}).run || {};
       openGate("human_review", {
@@ -3819,8 +3044,8 @@ async function openSession(tid) {
 
 /* 顶部步骤条 → 代表性回退锚点（回退到该节点刚完成，重跑其下游） */
 const STAGE_REVERT_NODE = {
-  clarify: "clarify_extract", graph: "graph_type_select", graph_review: "graph_generate",
-  search: "code_search", code: "graph_render", test: "checklist_route_gate", review: "test_run",
+  clarify: "clarify_extract", graph: "graph_generate",
+  search: "code_search", code: "graph_render", test: "checklist_route_match", review: "test_run",
 };
 
 async function loadHistory() {
@@ -4032,12 +3257,6 @@ function updateComposer() {
   } else if (S.gate) {
     hint.textContent = S.gate === "requirement_review"
       ? "需求确认待决策 — 请在确认窗中核对字段并确认或驳回"
-      : S.gate === "graph_type_select"
-      ? "图种类待选择 — 请在弹窗中挑选本次逻辑图的种类"
-      : S.gate === "checklist_route"
-      ? "业务清单路由待确认 — 请在弹窗中勾选要注入的检查清单"
-      : S.gate === "graph_review"
-      ? "制图评审待决策 — 弹窗内通过 / 驳回重制图，或「⟲ 修改需求重制图」改需求"
       : "人工验收待决策 — 弹窗内通过 / 驳回，或「⟲ 改需求重跑」回退改需求";
     send.disabled = true;
     input.disabled = true;
@@ -4074,13 +3293,8 @@ function autoresize() {
 function sendChat() {
   const t = $("chatInput");
   const text = t.value.trim();
-  if (!text || S.running || S.gate || S.stopped || S.intaking) return;
+  if (!text || S.running || S.gate || S.stopped) return;
   if (!S.tid) { createAndStart(text); return; }  // 单一入口：无会话时发送 = 创建会话
-  // chip 在显（用户没选过「仍按文本发送」）：先走显式载入流程
-  if (!S.hasDocs && !$("docChip").classList.contains("hidden") && text !== S.docChipDismissed) {
-    docIntakeFlow();
-    return;
-  }
   t.value = ""; autoresize();
   addUserMsg(text);
   setRunning(true);
@@ -4157,15 +3371,20 @@ async function resumeRun() {
 
 async function createAndStart(text) {
   try {
+    const createBody = { set_fields: buildSetFields(), set_env: buildSetEnv() };
+    const artVal = $("fArtifactsAuto") ? $("fArtifactsAuto").value : "";
+    if (artVal) createBody.artifacts_auto = artVal === "1";
+    const diaVal = $("fDiagramMode") ? $("fDiagramMode").value : "";
+    if (diaVal) createBody.diagram_mode = diaVal;
     const { thread_id } = await api("/api/sessions", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ set_fields: buildSetFields(), set_env: buildSetEnv() }),
+      body: JSON.stringify(createBody),
     });
     S.tid = thread_id;
     localStorage.setItem("df-last-tid", thread_id);
     S.stage = "clarify";
     S.graph = null; S.report = null; S.gate = null; S.scripts = null;
-    S.hasDocs = false; S.noticeIds = new Set(); S.docChipDismissed = "";
+    S.noticeIds = new Set();
     S.history = []; S.lastSeq = 0;
     $("chatInput").value = ""; autoresize();
     resetFeed();
@@ -4188,7 +3407,7 @@ function newSession() {
   S.tid = null; S.gate = null; S.graph = null; S.report = null; S.scripts = null; S.stage = "clarify";
   S.history = []; S.lastSeq = 0; S.pendingEdit = null;
   S.stopped = false; S.stopping = false; S.stopSeen = false;
-  S.hasDocs = false; S.noticeIds = new Set(); S.docChipDismissed = ""; S.intaking = false;
+  S.noticeIds = new Set();
   localStorage.removeItem("df-last-tid");
   $("gateModal").classList.add("hidden");
   $("gatePill").classList.add("hidden");
@@ -4291,6 +3510,7 @@ function showEmptyState() {
    用户没提到的字段永远保留旧值 → 制图被带偏与输入无关）。示例请点「✦ 示例配置」。 */
 const CFG_DEFAULTS = {
   fRoot: ".", fCtx: "", fIoIn: "", fIoOut: "",
+  fArtifactsAuto: "", fDiagramMode: "",
   fEnvPlatform: "", fEnvAccess: "", fEnvDeploy: "", fEnvEncoding: "", fEnvDbs: "",
   fEnvProhib: "",
 };
@@ -4301,6 +3521,8 @@ function resetCfgForm() {
   $("fCtx").value = CFG_DEFAULTS.fCtx;
   $("fIoIn").value = CFG_DEFAULTS.fIoIn;
   $("fIoOut").value = CFG_DEFAULTS.fIoOut;
+  $("fArtifactsAuto").value = CFG_DEFAULTS.fArtifactsAuto;
+  $("fDiagramMode").value = CFG_DEFAULTS.fDiagramMode;
   $("fEnvPlatform").value = CFG_DEFAULTS.fEnvPlatform;
   $("fEnvAccess").value = CFG_DEFAULTS.fEnvAccess;
   $("fEnvDeploy").value = CFG_DEFAULTS.fEnvDeploy;
@@ -4335,11 +3557,15 @@ function cfgGroups() {
   if (ctx && ctx !== CFG_DEFAULTS.fCtx) groups.push({ key: "ctx", label: `背景：${ctx.slice(0, 14)}${ctx.length > 14 ? "…" : ""}`, clear: () => { $("fCtx").value = CFG_DEFAULTS.fCtx; } });
   if ((ioIn && ioIn !== CFG_DEFAULTS.fIoIn) || (ioOut && ioOut !== CFG_DEFAULTS.fIoOut))
     groups.push({ key: "io", label: "IO 约束", clear: () => { $("fIoIn").value = CFG_DEFAULTS.fIoIn; $("fIoOut").value = CFG_DEFAULTS.fIoOut; } });
-  // 测试环境（可选）：平台 / 部署形态 / 编码 / 数据库条数 / 禁止事项条数
   const selLabel = (id) => {
     const el = $(id), opt = el.selectedOptions && el.selectedOptions[0];
     return el.value && opt ? opt.textContent.trim() : "";
   };
+  const artLabel = selLabel("fArtifactsAuto");
+  if (artLabel) groups.push({ key: "artifactsAuto", label: `交付文档 ${artLabel}`, clear: () => { $("fArtifactsAuto").value = CFG_DEFAULTS.fArtifactsAuto; } });
+  const diaLabel = selLabel("fDiagramMode");
+  if (diaLabel) groups.push({ key: "diagramMode", label: `图示 ${diaLabel}`, clear: () => { $("fDiagramMode").value = CFG_DEFAULTS.fDiagramMode; } });
+  // 测试环境（可选）：平台 / 部署形态 / 编码 / 数据库条数 / 禁止事项条数
   const platformLabel = selLabel("fEnvPlatform");
   if (platformLabel) groups.push({ key: "envPlatform", label: `平台 ${platformLabel}`, clear: () => { $("fEnvPlatform").value = CFG_DEFAULTS.fEnvPlatform; } });
   const accessLabel = selLabel("fEnvAccess");
@@ -4423,31 +3649,18 @@ function initTags(el, initial) {
 
 /* ── 配置状态 ────────────────────────────────────────── */
 
-// 模型池条目的命名约定（见 devflow/config.py）：激活模型叫 "name"，池内其余叫 "name:model"。
-// 这里把展开后的条目聚合回 provider 分组，避免多模型时把页面挤爆。
-function groupProviders(providers) {
-  const groups = new Map();
-  (providers || []).forEach((p) => {
-    const i = p.name.indexOf(":");
-    const base = i > 0 ? p.name.slice(0, i) : p.name;
-    const model = i > 0 ? p.name.slice(i + 1) : p.model;
-    if (!groups.has(base)) groups.set(base, { name: base, key: p.key, models: [] });
-    groups.get(base).models.push(model || p.name);
-  });
-  return [...groups.values()];
-}
-
 async function loadHealth() {
   try {
     S.health = await api("/api/health");
-    const llm = S.health.llm || {};
-    const groups = groupProviders(llm.providers);
-    const realKey = groups.some((g) => g.key);
+    const providers = S.health.providers || {};
+    const agent = S.health.agents || {};
+    const isMock = providers.mode === "mock";
     const dot = $("healthDot");
-    dot.className = "dot" + (realKey ? " ok" : llm.mock_fallback ? " mock" : " bad");
-    $("healthText").textContent = realKey
-      ? groups.map((g) => g.name).join(" · ") + (llm.providers.length > 1 ? " ▾" : "")
-      : llm.mock_fallback ? "Mock 模式" : "未配置";
+    dot.className = "dot" + (isMock ? " mock" : " ok");
+    // 顶栏只反映实际运行模式；LLM_USE_MOCK_FALLBACK 是失败兜底开关，不代表当前在用 Mock
+    $("healthText").textContent = isMock
+      ? "Mock 演示模式"
+      : agent.active ? `Agent ${agent.active}` : "未配置 Agent";
   } catch {
     $("healthDot").className = "dot bad";
     $("healthText").textContent = "服务异常";
@@ -4461,107 +3674,15 @@ function toggleHealthPop() {
   renderHealthPop();
 }
 
-/* 供应商面板：兜底链顺序（可改首选）+ 连通性检测 + mock 兜底状态 */
+/* 状态面板：LLM 与执行层都走 ACP Agent 会话，这里只展示运行态 */
 async function renderHealthPop() {
   const pop = $("healthPop");
   pop.innerHTML = "";
-  pop.appendChild(h("div", "row", "加载中…"));
+  try { S.health = await api("/api/health"); } catch { /* 用上次缓存 */ }
+  const llm = S.health?.llm || {};
+  const providers = S.health?.providers || {};
 
-  let chain = [], mockFb = false;
-  try {
-    const prov = await api("/api/providers");
-    chain = prov.chain || [];
-    mockFb = !!prov.mock_fallback;
-  } catch (err) {
-    pop.innerHTML = "";
-    pop.appendChild(h("div", "row", "读取失败: " + err.message));
-    return;
-  }
-
-  pop.innerHTML = "";
-  pop.appendChild(h("h4", null, "LLM 提供商 · 兜底链（自上而下优先）"));
-
-  const checkOut = h("div", "sec");
-  if (!chain.length) pop.appendChild(h("div", "row", "未配置提供商（Mock 兜底）"));
-  chain.forEach((p, i) => {
-    const rowEl = h("div", "prov-row" + (i === 0 && !p.disabled ? " active" : "") + (p.disabled ? " disabled" : ""));
-    const head = h("div", "prov-head");
-    head.appendChild(h("span", "mono", `${i + 1}.`));
-    head.appendChild(h("b", null, p.name));
-    head.appendChild(h("span", "mono prov-model", p.model));
-    if (p.disabled) head.appendChild(h("span", "prov-badge bad", "已停用·鉴权失败"));
-    else if (p.sticky) head.appendChild(h("span", "prov-badge", "使用中·命中缓存"));
-    else if (i === 0) head.appendChild(h("span", "prov-badge", "首选"));
-    rowEl.appendChild(head);
-
-    const ops = h("div", "prov-ops");
-    if (!p.disabled && i > 0) {
-      const use = h("button", "prov-btn", "设为首选");
-      use.onclick = async () => {
-        try {
-          await api("/api/providers/active", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ name: p.name, model: p.model }),
-          });
-          toast("已切换首选供应商", `${p.name} · ${p.model} 将优先处理后续请求（全局生效）`);
-          renderHealthPop();
-          loadHealth();
-        } catch (err) { toast("切换失败", err.message, "err"); }
-      };
-      ops.appendChild(use);
-    }
-    const testLabel = p.disabled ? "检测并启用" : "检测";
-    const test = h("button", "prov-btn", testLabel);
-    test.onclick = async () => {
-      test.disabled = true; test.textContent = "检测中…";
-      try {
-        const r = await api("/api/providers/check", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: p.name }),
-        });
-        const rep = (r.reports || [])[0] || {};
-        test.classList.add(rep.ok ? "ok" : "bad");
-        test.textContent = rep.ok
-          ? `✓ ${rep.elapsed_ms}ms`
-          : `✗ ${rep.error_code || "ERR"}: ${String(rep.error_message || "").slice(0, 60)}`;
-        if (rep.ok || rep.error_code === "HTTP.AUTH") setTimeout(renderHealthPop, 600);
-      } catch (err) {
-        test.classList.add("bad");
-        test.textContent = "✗ " + err.message;
-      }
-      test.disabled = false;
-    };
-    ops.appendChild(test);
-    rowEl.appendChild(ops);
-    pop.appendChild(rowEl);
-  });
-
-  const opRow = h("div", "prov-ops");
-  const checkAll = h("button", "prov-btn", "一键检测全部连通性");
-  checkAll.onclick = async () => {
-    checkAll.disabled = true; checkAll.textContent = "检测中…（逐个调用，约 10-60s）";
-    checkOut.innerHTML = "";
-    try {
-      const r = await api("/api/providers/check", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-      });
-      (r.reports || []).forEach((rep) => {
-        const line = h("div", "row");
-        line.appendChild(h("span", null, rep.ok ? "✓" : "✗"));
-        line.appendChild(h("span", "mono", rep.ok
-          ? `${rep.name} · ${rep.model} — ${rep.elapsed_ms}ms — ${String(rep.reply || "").slice(0, 20)}`
-          : `${rep.name} — [${rep.error_code}] ${String(rep.error_message || "").slice(0, 90)}`));
-        checkOut.appendChild(line);
-      });
-    } catch (err) {
-      checkOut.appendChild(h("div", "row", "检测失败: " + err.message));
-    }
-    checkAll.disabled = false; checkAll.textContent = "一键检测全部连通性";
-  };
-  opRow.appendChild(checkAll);
-  pop.appendChild(opRow);
-  pop.appendChild(checkOut);
-
+  pop.appendChild(h("h4", null, "执行层"));
   const row = (k, v) => {
     const r = h("div", "row");
     r.appendChild(h("span", null, k));
@@ -4569,15 +3690,17 @@ async function renderHealthPop() {
     return r;
   };
   const sec = h("div", "sec");
-  sec.appendChild(row("Mock 兜底", mockFb ? "开启" : "关闭"));
-  const pipe = S.health?.pipeline || {};
-  sec.appendChild(row("代码检索", pipe.code_search || "mock"));
-  sec.appendChild(row("代码生成", pipe.code_edit || "mock"));
-  sec.appendChild(row("测试生成", pipe.test_gen || "mock"));
+  sec.appendChild(row("检索 / 改码 / 用例", providers.mode === "mock" ? "Mock（离线）" : "同一 Agent 会话"));
+  sec.appendChild(row("执行实现", providers.mode === "mock" ? "Mock（离线）" : "ACP Agent"));
+  sec.appendChild(row("LLM 失败兜底", llm.mock_fallback ? "开启（仅失败时生效）" : "关闭"));
   sec.appendChild(row("Checkpoint", S.health?.checkpoint_db?.path || ""));
   pop.appendChild(sec);
-  if (mockFb && chain.length === 0) {
-    pop.appendChild(h("div", "warn", "当前 LLM 输出为 Mock 演示数据；复制 .env.example 为 .env 并填入真实 Key 即可获得真实结果。"));
+  if (providers.mode === "mock") {
+    pop.appendChild(h("div", "warn",
+      "当前为 Mock 演示模式（DEVFLOW_PROVIDERS=mock）：检索 / 改码 / 用例全部返回演示数据。"));
+  } else if (llm.mock_fallback) {
+    pop.appendChild(h("div", "hint",
+      "LLM 失败兜底已开启：仅当 Agent 调用失败时才返回演示数据（LLM_USE_MOCK_FALLBACK=1），正常走上方 ACP Agent 会话。"));
   }
 }
 
@@ -4680,21 +3803,13 @@ function boot() {
   $("chatInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) { e.preventDefault(); composerAction(); }
   });
-  $("chatInput").addEventListener("input", () => { autoresize(); updateComposer(); updateDocChip(); });
+  $("chatInput").addEventListener("input", () => { autoresize(); updateComposer(); });
   $("btnSend").onclick = composerAction;
 
   // 文档路径确认 chip：载入走显式摄入端点，「仍按文本发送」对同文本不再重复弹
-  $("btnDocIntake").onclick = () => docIntakeFlow();
-  $("btnDocAsText").onclick = () => {
-    S.docChipDismissed = $("chatInput").value.trim();
-    updateDocChip();
-  };
-
   // 门禁
   $("btnApprove").onclick = () => submitGate("approve", null);
   $("btnReject").onclick = () => {
-    // 清单路由门禁的「跳过」无需填意见，直接决策
-    if (S.gate === "checklist_route") { submitGate("reject", null); return; }
     $("gateCommentWrap").classList.remove("hidden");
     $("btnReject").classList.add("hidden");
     $("btnGateSubmit").classList.remove("hidden");
@@ -4720,11 +3835,7 @@ function boot() {
   $("btnDistillGen").onclick = genDistill;
   $("btnDistillBack").onclick = () => distillShowForm(true);
   $("btnDistillCommit").onclick = commitDistill;
-  // 上传清单文档入库 / 手写清单 / TC-CHECKLIST 浏览
-  $("btnImportCancel").onclick = closeImportModal;
-  $("btnImportGen").onclick = genImport;
-  $("btnImportBack").onclick = () => importShowForm(true);
-  $("btnImportCommit").onclick = commitImport;
+  // 手写清单 / TC-CHECKLIST 浏览
   $("btnManualCancel").onclick = closeManualModal;
   $("btnManualGen").onclick = genManual;
   $("btnManualBack").onclick = () => manualShowForm(true);
@@ -4760,7 +3871,6 @@ function boot() {
   $("btnLibraryClose").onclick = () => $("libraryModal").classList.add("hidden");
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (!$("importModal").classList.contains("hidden")) { closeImportModal(); return; }
     if (!$("addCaseModal").classList.contains("hidden")) { closeAddCaseModal(); return; }
     if (!$("caseDetailModal").classList.contains("hidden")) { closeCaseDetail(); return; }
     if (!$("manualModal").classList.contains("hidden")) { closeManualModal(); return; }
@@ -4788,10 +3898,9 @@ boot();
    ═══════════════════════════════════════════════════════════════ */
 
 const AGENT_UI = {
-  info: null,          // GET /api/agents 的最近结果
   models: [],          // 当前 Agent 的模型列表
+  modelsFor: "",       // models 属于哪个 Agent（换 Agent 要清空，否则串列表）
   modelFilter: "",
-  busy: false,
   ixKey: "",           // 已渲染交互的指纹（避免重复画卡）
 };
 
@@ -4802,59 +3911,26 @@ const MODE_LABEL = {
   auto: "Auto 全自动",
 };
 
-/* 顶栏面板：先画原有 LLM 提供商，再插入 Agent 段 */
+/* 顶栏状态面板：只留执行层路由 + 会话权限（Agent / 模型改到输入框下方选） */
 const _healthPopBase = renderHealthPop;
 renderHealthPop = async function renderHealthPopWithAgent() {
   await _healthPopBase();
   const pop = $("healthPop");
   const sec = h("div", "agent-sec");
-  sec.appendChild(h("h4", null, "Agent 执行体 · 会话权限"));
+  sec.appendChild(h("h4", null, "会话权限"));
   const box = h("div", "sec", "加载中…");
   sec.appendChild(box);
   pop.appendChild(sec);
   try {
-    await renderAgentSection(box);
+    await renderModeSection(box);
   } catch (err) {
     box.textContent = "读取失败: " + err.message;
   }
 };
 
-async function renderAgentSection(box) {
+async function renderModeSection(box) {
   const r = await api("/api/agents");
-  AGENT_UI.info = r;
   box.innerHTML = "";
-  (r.agents || []).forEach((a) => {
-    const row = h("div", "prov-row" + (a.name === r.active.name ? " active" : "") + (a.ok ? "" : " disabled"));
-    const head = h("div", "prov-head");
-    head.appendChild(h("b", null, a.title || a.name));
-    head.appendChild(h("span", "mono prov-model", a.version || ""));
-    head.appendChild(h("span", "prov-badge" + (a.ok ? "" : " bad"), a.ok ? "可用" : "不可用"));
-    row.appendChild(head);
-    if (!a.ok) row.appendChild(h("div", "agent-note", (a.notes || []).join("；")));
-    const enf = a.enforcement || {};
-    if (Object.keys(enf).length) {
-      row.appendChild(h("div", "agent-note",
-        "权限强制：" + Object.entries(enf).map(([m, lvl]) => `${m}=${lvl}`).join(" · ")));
-    }
-    const ops = h("div", "prov-ops");
-    if (a.name !== r.active.name) {
-      const use = h("button", "prov-btn", "使用此 Agent");
-      use.onclick = async () => {
-        try {
-          await api("/api/agents/active", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ name: a.name }),
-          });
-          toast("已切换 Agent", `${a.name}：新会话生效；进行中的会话保持原 Agent（切走后下次对话交接）`);
-          await renderAgentSection(box);
-        } catch (err) { toast("切换失败", err.message, "err"); }
-      };
-      ops.appendChild(use);
-    }
-    row.appendChild(ops);
-    box.appendChild(row);
-  });
-
   const modeRow = h("div", "agent-mode");
   ["plan", "scope", "build", "auto"].forEach((m) => {
     const b = h("button", "prov-btn" + (m === r.permission_mode ? " on" : ""), MODE_LABEL[m] || m);
@@ -4865,7 +3941,7 @@ async function renderAgentSection(box) {
           body: JSON.stringify({ mode: m }),
         });
         toast("已设权限模式", `${MODE_LABEL[m]}：对新建会话生效；进行中的会话继续用原模式`);
-        await renderAgentSection(box);
+        await renderModeSection(box);
       } catch (err) { toast("设置失败", err.message, "err"); }
     };
     modeRow.appendChild(b);
@@ -4875,60 +3951,184 @@ async function renderAgentSection(box) {
     "当前模式：" + (MODE_LABEL[r.permission_mode] || r.permission_mode) +
     "（新建会话生效）· plan=只读 · scope=只写产出目录 · build=项目读写 · auto=全自动" +
     "（需显式选择，不产生确认请求）"));
+}
 
-  const active = (r.agents || []).find((a) => a.name === r.active.name);
-  if (active && active.ok) {
-    const search = h("input", "agent-model-search");
-    search.placeholder = "搜索模型…（回车无副作用，点选生效）";
-    search.value = AGENT_UI.modelFilter;
-    const list = h("div", "agent-model-list");
-    const draw = () => {
-      const q = AGENT_UI.modelFilter.trim().toLowerCase();
-      list.innerHTML = "";
-      const items = AGENT_UI.models.filter((m) =>
-        !q || m.id.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q));
-      if (!items.length) list.appendChild(h("div", "agent-note", "无匹配模型"));
-      items.slice(0, 80).forEach((m) => {
-        const b = h("button", "agent-model" + (m.id === r.active.model ? " on" : ""), m.name || m.id);
-        b.title = m.id;
-        b.onclick = async () => {
+/* ── 输入框下方：Agent / 模型 下拉 ───────────────────── */
+
+const AGENT_BAR = { agents: [], active: {}, loaded: false };
+
+const isPlaceholderAgent = (a) => (a.capabilities || {}).implemented === false;
+
+function initAgentBar() {
+  const toggle = (openId, closeId) => {
+    $(openId).classList.toggle("hidden");
+    $(closeId).classList.add("hidden");
+  };
+  $("ddAgentBtn").onclick = (e) => { e.stopPropagation(); toggle("ddAgentMenu", "ddModelMenu"); };
+  $("ddModelBtn").onclick = (e) => {
+    e.stopPropagation();
+    toggle("ddModelMenu", "ddAgentMenu");
+    const a = activeAgent();
+    if (a && a.ok && AGENT_UI.modelsFor !== a.name) {
+      loadAgentModels(a.name, false).then(drawModelMenu).catch(() => {});
+    }
+  };
+  document.addEventListener("click", (e) => {
+    if (!$("ddAgent").contains(e.target)) $("ddAgentMenu").classList.add("hidden");
+    if (!$("ddModel").contains(e.target)) $("ddModelMenu").classList.add("hidden");
+  });
+}
+
+async function loadAgentBar() {
+  try {
+    const r = await api("/api/agents");
+    AGENT_BAR.agents = r.agents || [];
+    AGENT_BAR.active = r.active || {};
+    AGENT_BAR.loaded = true;
+  } catch (err) {
+    $("ddAgentVal").textContent = "读取失败";
+    return;
+  }
+  drawAgentBar();
+  const a = activeAgent();
+  if (a && a.ok && AGENT_UI.modelsFor !== a.name) {
+    try { await loadAgentModels(a.name, false); } catch { /* 模型探测失败就留空 */ }
+  }
+  drawAgentBar();
+}
+
+const activeAgent = () => AGENT_BAR.agents.find((a) => a.name === AGENT_BAR.active.name);
+
+function drawAgentBar() {
+  const a = activeAgent();
+  $("ddAgentVal").textContent = a
+    ? (a.title || a.name) + (a.ok ? "" : " · 不可用")
+    : (AGENT_BAR.loaded ? "未配置" : "读取中…");
+  $("ddModelVal").textContent = AGENT_BAR.active.model || "Agent 默认";
+  $("ddModelVal").title = AGENT_BAR.active.model || "";
+  $("ddModelBtn").disabled = !(a && a.ok);
+  drawAgentMenu();
+  drawModelMenu();
+}
+
+function drawAgentMenu() {
+  const menu = $("ddAgentMenu");
+  menu.innerHTML = "";
+  const agents = AGENT_BAR.agents;
+  const groups = [
+    { label: "已安装", items: agents.filter((a) => a.ok) },
+    { label: "未安装 · 装好即可切换", items: agents.filter((a) => !a.ok && !isPlaceholderAgent(a)) },
+    { label: "本版本不支持", items: agents.filter(isPlaceholderAgent) },
+  ];
+  groups.forEach((g) => {
+    if (!g.items.length) return;
+    menu.appendChild(h("div", "dd-group", g.label));
+    g.items.forEach((a) => {
+      const on = a.name === AGENT_BAR.active.name;
+      const row = h("button", "dd-item" + (on ? " on" : "") + (a.ok ? "" : " off"));
+      row.appendChild(h("span", "dd-check", on ? "✓" : ""));
+      row.appendChild(h("span", "dd-name", a.title || a.name));
+      row.appendChild(h("span", "dd-meta", a.ok ? (on ? "当前" : a.version || "") : "不可用"));
+      if (a.ok) {
+        row.onclick = async () => {
+          menu.classList.add("hidden");
+          if (on) return;
           try {
+            // 模型跟着 Agent 走：切换时清空，回到该 Agent 自己的默认模型
             await api("/api/agents/active", {
               method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ model: m.id }),
+              body: JSON.stringify({ name: a.name, model: "" }),
             });
-            toast("已选模型", `${m.id}：新会话生效`);
-            await renderAgentSection(box);
-          } catch (err) { toast("选择失败", err.message, "err"); }
+            AGENT_BAR.active = { name: a.name, model: "" };
+            AGENT_UI.models = []; AGENT_UI.modelsFor = ""; AGENT_UI.modelFilter = "";
+            toast("已切换 Agent", `${a.name} · 新会话生效，模型回到该 Agent 默认`);
+            drawAgentBar();
+            loadHealth();
+            await loadAgentBar();
+          } catch (err) { toast("切换失败", err.message, "err"); }
         };
-        list.appendChild(b);
-      });
-    };
-    search.addEventListener("input", () => { AGENT_UI.modelFilter = search.value; draw(); });
-    box.appendChild(search);
+      } else {
+        row.disabled = true;
+        row.title = a.hint || "不可用";
+      }
+      menu.appendChild(row);
+      const hint = a.hint
+        || (isPlaceholderAgent(a) ? "尚未接入（占位）" : (a.notes || []).join("；"));
+      if (!a.ok && hint) menu.appendChild(h("div", "dd-cmd", hint));
+    });
+  });
+}
 
-    const ops = h("div", "prov-ops");
-    const refresh = h("button", "prov-btn", "刷新模型");
-    refresh.onclick = async () => {
-      refresh.disabled = true; refresh.textContent = "刷新中…";
-      try { await loadAgentModels(active.name, true); draw(); refresh.textContent = `已刷新 ${AGENT_UI.models.length} 个`; }
-      catch (err) { refresh.textContent = "刷新失败"; toast("刷新失败", err.message, "err"); }
-      refresh.disabled = false;
-    };
-    ops.appendChild(refresh);
-    box.appendChild(ops);
-
-    if (!AGENT_UI.models.length) await loadAgentModels(active.name, false);
-    draw();
-    box.appendChild(list);
+function drawModelMenu() {
+  const menu = $("ddModelMenu");
+  menu.innerHTML = "";
+  const a = activeAgent();
+  if (!a || !a.ok) {
+    menu.appendChild(h("div", "dd-empty", "先选择一个可用的 Agent"));
+    return;
   }
+  const search = h("input", "dd-search");
+  search.placeholder = `搜索 ${a.name} 的模型…`;
+  search.value = AGENT_UI.modelFilter;
+  const list = h("div", "dd-list");
+  const draw = () => {
+    const q = AGENT_UI.modelFilter.trim().toLowerCase();
+    list.innerHTML = "";
+    if (AGENT_UI.modelsFor !== a.name && !AGENT_UI.models.length) {
+      list.appendChild(h("div", "dd-empty", "加载中…"));
+      return;
+    }
+    const items = AGENT_UI.models.filter((m) =>
+      !q || m.id.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q));
+    if (!items.length) list.appendChild(h("div", "dd-empty", "无匹配模型"));
+    items.slice(0, 200).forEach((m) => {
+      const on = m.id === AGENT_BAR.active.model;
+      const b = h("button", "dd-item" + (on ? " on" : ""));
+      b.appendChild(h("span", "dd-check", on ? "✓" : ""));
+      b.appendChild(h("span", "dd-name", m.name || m.id));
+      b.appendChild(h("span", "dd-meta", on ? "当前" : ""));
+      b.title = m.id;
+      b.onclick = async () => {
+        menu.classList.add("hidden");
+        try {
+          await api("/api/agents/active", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model: m.id }),
+          });
+          AGENT_BAR.active.model = m.id;
+          drawAgentBar();
+          toast("已选模型", `${m.id}：新会话生效`);
+          loadHealth();
+        } catch (err) { toast("选择失败", err.message, "err"); }
+      };
+      list.appendChild(b);
+    });
+  };
+  search.addEventListener("input", () => { AGENT_UI.modelFilter = search.value; draw(); });
+  const head = h("div", "dd-head");
+  head.appendChild(search);
+  const refresh = h("button", "prov-btn", "刷新");
+  refresh.onclick = async (e) => {
+    e.stopPropagation();
+    refresh.disabled = true;
+    try { await loadAgentModels(a.name, true); draw(); } catch (err) { toast("刷新失败", err.message, "err"); }
+    refresh.disabled = false;
+  };
+  head.appendChild(refresh);
+  menu.appendChild(head);
+  menu.appendChild(list);
+  draw();
 }
 
 async function loadAgentModels(name, refresh) {
+  if (AGENT_UI.modelsFor !== name) { AGENT_UI.models = []; AGENT_UI.modelsFor = name; }
   const r = await api(`/api/agents/${encodeURIComponent(name)}/models?refresh=${refresh ? 1 : 0}`);
   AGENT_UI.models = r.models || [];
   return AGENT_UI.models;
 }
+
+initAgentBar();
+loadAgentBar();
 
 /* ── 轮内交互：权限请求 / Agent 提问 ─────────────────── */
 

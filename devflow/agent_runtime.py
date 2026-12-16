@@ -12,6 +12,7 @@ from typing import Any
 
 from agent_hub import SessionHost, SessionRef
 
+from .agent_concurrency import agent_slot
 from .config import settings
 
 # 阶段 → Agent 原生模式（只读阶段用 plan，改码/测试用 build）
@@ -154,15 +155,11 @@ def decision_digest(state: dict[str, Any]) -> str:
     if state.get("review_feedback"):
         bits.append(f"用户驳回意见：{state['review_feedback']}")
     if state.get("graph_type"):
-        bits.append(f"用户选定图种类：{state['graph_type']}")
-    if state.get("skip_graph"):
-        bits.append("用户选择跳过制图，直接做清单路由与测试设计")
-    if state.get("env_decision"):
-        bits.append(f"测试环境决策：{state['env_decision']}")
+        bits.append(f"图种类：{state['graph_type']}")
     ctx = state.get("checklist_context") or {}
     if ctx.get("checklists"):
         names = [c.get("rel_dir") or c.get("name") or "" for c in ctx["checklists"]]
-        bits.append("已确认业务检查清单：" + "、".join(n for n in names if n))
+        bits.append("已加载业务检查清单：" + "、".join(n for n in names if n))
     adopted = state.get("adopted_cases")
     if adopted:
         bits.append(f"用户采纳用例 {len(adopted)} 条（采纳即评审通过）")
@@ -198,7 +195,8 @@ def turn(
     ref = _ref_from_state(state)
     if ref is None:
         raise RuntimeError("agent_session 未建立，先调用 ensure_session()")
-    result = host().turn(ref, prompt, on_event=on_event, timeout=timeout)
+    with agent_slot():
+        result = host().turn(ref, prompt, on_event=on_event, timeout=timeout)
     updated = dict(state.get("agent_session") or {})
     updated.update(ref.to_dict())
     updated["status"] = "active"
@@ -254,16 +252,30 @@ def probe_agent(name: str) -> dict[str, Any]:
         detail_bits.append("未安装或 ACP 握手失败")
     return {
         "name": info.name,
+        "title": info.title or info.name,
         "ok": info.installed,
         "detail": " | ".join(detail_bits),
         "version": info.version,
         "capabilities": caps,
         "enforcement": {k: v.value for k, v in (info.enforcement or {}).items()},
         "notes": info.notes,
+        "hint": _INSTALL_HINTS.get(info.name.lower(), ""),
     }
 
 
+# 未安装 / 未登录时给用户的下一步命令（与 doctor 的安装指引一致）
+_INSTALL_HINTS: dict[str, str] = {
+    "opencode": "curl -fsSL https://opencode.ai/install.sh | bash · 然后 opencode auth login",
+    "pi": "npm install -g @mariozechner/pi-coding-agent · 然后运行一次 pi 登录",
+}
+
+
 def list_agents() -> list[dict[str, Any]]:
-    """探测已配置的 Agent（opencode / pi 必选，其余占位）。"""
-    names = [settings.AGENT_NAME, "pi"]
-    return [probe_agent(name) for name in sorted(set(names))]
+    """探测全部已知 Agent。
+
+    固定探测全量而不是「当前 Agent + pi」：否则切到 pi 后 opencode 会从列表消失，
+    UI 就再也切不回来。
+    """
+    import agent_hub
+
+    return [probe_agent(name) for name in agent_hub.known_agents()]

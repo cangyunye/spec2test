@@ -15,11 +15,7 @@ from typing import Any
 import pytest
 from langgraph.types import Command
 
-from devflow.orchestrator import (
-    _route_after_graph_review,
-    build_graph_with_providers,
-    initial_state,
-)
+from devflow.orchestrator import build_graph_with_providers, initial_state
 from devflow.providers import (
     MockCodeEdit,
     MockCodeGraphRender,
@@ -133,20 +129,6 @@ class TestValidateRequirementTwoModes:
 # ═══════════════════════════════════════════════════════════════════
 
 
-class TestGraphReviewModeRoutes:
-    def test_no_code_label(self):
-        s = {"current_stage": "test", "requirement": {"existing_code_accessible": False}}
-        assert _route_after_graph_review(s) == "no_code"
-
-    def test_with_code_label(self):
-        s = {"current_stage": "search", "requirement": {"project_root": "/w"}}
-        assert _route_after_graph_review(s) == "with_code"
-
-    def test_rejected_label(self):
-        s = {"current_stage": "graph", "requirement": {}}
-        assert _route_after_graph_review(s) == "rejected"
-
-
 class TestReviewModeRoutes:
     def test_rejected_test_route(self):
         from devflow.nodes.review import route_after_review
@@ -236,24 +218,15 @@ class TestE2ERequirementOnly:
         self.config = {"configurable": {"thread_id": self.tid}}
 
     def test_full_pipeline_without_code(self):
-        # 1. 启动 → 过需求确认门 + 图种类门 → 停在制图门禁
+        # 启动 → 需求确认门 →（制图/环境/清单/测试设计全自动）→ 停在终审 review
         list(self.graph.stream(_requirement_only_state(), self.config, stream_mode="updates"))
+        snapshot = self.graph.get_state(self.config)
+        assert "requirement_review" in (snapshot.next or [])
         list(self.graph.stream(Command(resume="confirm"), self.config, stream_mode="updates"))
-        list(self.graph.stream(Command(resume="flowchart"), self.config, stream_mode="updates"))
         snapshot = self.graph.get_state(self.config)
-        assert "graph_review" in (snapshot.next or [])
+        assert "review" in (snapshot.next or []), f"确认需求后应直达终审，实际 next={snapshot.next}"
 
-        # 2. 制图门 approve（未提供代码）→ 清单路由门（必弹，空库跳过）→ 终审 review
-        list(self.graph.stream(Command(resume="approve"), self.config, stream_mode="updates"))
-        snapshot = self.graph.get_state(self.config)
-        assert "checklist_route_gate" in (snapshot.next or []), \
-            f"制图门后应先停在清单路由门，实际 next={snapshot.next}"
-        list(self.graph.stream(Command(resume={"decision": "skip"}), self.config, stream_mode="updates"))
-        snapshot = self.graph.get_state(self.config)
-        next_nodes = snapshot.next or []
-        assert "review" in next_nodes, f"清单门跳过后应到达终审，实际 next={next_nodes}"
-
-        # 3. 产物检查：无检索/无代码变更，但测试场景已设计
+        # 产物检查：无检索/无代码变更，但测试场景已设计
         vals = snapshot.values
         assert vals.get("code_context") in (None, [])
         assert vals.get("code_changes") in (None, [])
@@ -264,19 +237,16 @@ class TestE2ERequirementOnly:
         assert not run.get("executed")
         assert "仅需求模式" in (run.get("skip_reason") or "")
 
-        # 4. 终审 approve → 结束
+        # 终审 approve → 结束
         list(self.graph.stream(Command(resume="approve"), self.config, stream_mode="updates"))
         snapshot = self.graph.get_state(self.config)
         assert snapshot.next == ()
         assert snapshot.values.get("current_stage") == "done"
 
     def test_review_reject_goes_back_to_test_gen(self):
-        # 1. 跑到制图门并通过（清单门必弹，空库跳过；仅需求模式 → 直达终审）
+        # 1. 需求确认后全自动跑到终审（仅需求模式 → 直达终审）
         list(self.graph.stream(_requirement_only_state(), self.config, stream_mode="updates"))
         list(self.graph.stream(Command(resume="confirm"), self.config, stream_mode="updates"))
-        list(self.graph.stream(Command(resume="flowchart"), self.config, stream_mode="updates"))
-        list(self.graph.stream(Command(resume="approve"), self.config, stream_mode="updates"))
-        list(self.graph.stream(Command(resume={"decision": "skip"}), self.config, stream_mode="updates"))
         snapshot = self.graph.get_state(self.config)
         assert "review" in (snapshot.next or [])
 

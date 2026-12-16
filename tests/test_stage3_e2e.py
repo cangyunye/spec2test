@@ -1,8 +1,8 @@
 """阶段三端到端集成测试。
 
 用 Mock Provider + Mock LLM 跑通 build_graph_with_providers 全链路：
-  clarify → graph_generate → code_search → graph_render → code_gen → test_gen → review (interrupt)
-  → resume(approve) → END
+  clarify → requirement_review → graph_generate → env_check → code_search → graph_render
+  → code_gen → apply_code → checklist_route_match → test_gen → review (interrupt) → approve → END
 
 以及验收 reject → 回退 code_gen → 再次到达 review。
 """
@@ -89,10 +89,13 @@ class TestGraphStructure:
         expected = {
             "clarify_extract", "clarify_validate", "clarify_build_question",
             "compress_messages", "graph_generate", "dead_letter_drain",
-            "code_search", "graph_render", "graph_review", "env_check", "env_review", "code_gen",
-            "apply_code", "test_gen", "test_run", "review",
+            "code_search", "graph_render", "env_check", "code_gen",
+            "apply_code", "checklist_route_match", "test_gen", "test_script", "test_run", "review",
         }
         assert expected.issubset(node_names), f"缺失节点: {expected - node_names}"
+        removed = {"graph_review", "graph_type_select", "env_review", "checklist_route_gate",
+                   "feature_split", "feature_gate"}
+        assert not (removed & node_names), f"已删门禁仍在图里: {removed & node_names}"
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -110,47 +113,27 @@ class TestE2EHappyPath:
         self.config = {"configurable": {"thread_id": self.tid}}
 
     def test_full_pipeline_approve(self):
-        # 1. 启动 graph（带完整需求 + 用户消息）
+        # 1. 启动 → 停在需求确认门
         state = _full_initial_state()
         list(self.graph.stream(state, self.config, stream_mode="updates"))
-        # 1.5 先过制图前需求确认门禁，再过图种类门禁（两个 interrupt）
-        list(self.graph.stream(Command(resume="confirm"), self.config, stream_mode="updates"))
-        list(self.graph.stream(Command(resume="flowchart"), self.config, stream_mode="updates"))
+        snapshot = self.graph.get_state(self.config)
+        assert "requirement_review" in (snapshot.next or [])
 
-        # 2. 先停在制图门禁（graph_review）：确认图↔需求对齐
+        # 2. 确认需求 → 其余节点全自动推进，直达终审 review
+        list(self.graph.stream(Command(resume="confirm"), self.config, stream_mode="updates"))
         snapshot = self.graph.get_state(self.config)
         next_nodes = snapshot.next or []
-        assert "graph_review" in next_nodes, f"期望先到达制图门禁，实际 next={next_nodes}"
+        assert "review" in next_nodes, f"确认需求后应自动到达终审，实际 next={next_nodes}"
         vals = snapshot.values
         assert vals.get("logic_graph") is not None
         assert len(vals.get("logic_graph", {}).get("nodes", [])) >= 2
-
-        # 3. 制图门 approve → 环境确认门 → 清单路由门（必弹，空库跳过）→ 终审 review
-        list(self.graph.stream(Command(resume="approve"), self.config, stream_mode="updates"))
-        # 环境确认门（代码模式必弹）：自动化动手前先立测试环境档案并预检
-        snapshot = self.graph.get_state(self.config)
-        assert "env_review" in (snapshot.next or []), \
-            f"制图通过后应先停在环境确认门，实际 next={snapshot.next}"
-        assert snapshot.values.get("env_preflight") is not None  # 预检报告已落 checkpoint
-        list(self.graph.stream(Command(resume="confirm"), self.config, stream_mode="updates"))
-        snapshot = self.graph.get_state(self.config)
-        assert "checklist_route_gate" in (snapshot.next or []), \
-            f"环境确认后应停在清单路由门，实际 next={snapshot.next}"
-        list(self.graph.stream(Command(resume={"decision": "skip"}), self.config, stream_mode="updates"))
-        snapshot = self.graph.get_state(self.config)
-        next_nodes = snapshot.next or []
-        assert "review" in next_nodes, f"清单门跳过后应到达终审 review，实际 next={next_nodes}"
-
-        # 4. 检查 state 产物
-        vals = snapshot.values
+        assert vals.get("env_preflight") is not None  # 预检报告已落 checkpoint
         assert len(vals.get("code_context", [])) > 0
         assert len(vals.get("code_changes", [])) > 0
         assert vals.get("test_report") is not None
 
-        # 5. 终审 approve
+        # 3. 终审 approve → 结束
         list(self.graph.stream(Command(resume="approve"), self.config, stream_mode="updates"))
-
-        # 6. 检查流程结束
         snapshot = self.graph.get_state(self.config)
         assert snapshot.next == (), f"期望流程结束，实际 next={snapshot.next}"
         assert snapshot.values.get("current_stage") == "done"
@@ -171,29 +154,17 @@ class TestE2ERejectPath:
         self.config = {"configurable": {"thread_id": self.tid}}
 
     def test_reject_goes_back_to_code_gen(self):
-        # 1. 跑到制图门禁并通过
+        # 1. 需求确认后自动跑到终审
         state = _full_initial_state()
         list(self.graph.stream(state, self.config, stream_mode="updates"))
         list(self.graph.stream(Command(resume="confirm"), self.config, stream_mode="updates"))
-        list(self.graph.stream(Command(resume="flowchart"), self.config, stream_mode="updates"))
-        snapshot = self.graph.get_state(self.config)
-        assert "graph_review" in (snapshot.next or [])
-        list(self.graph.stream(Command(resume="approve"), self.config, stream_mode="updates"))
-        # 环境确认门（代码模式必弹）：自动化动手前先立测试环境档案并预检
-        snapshot = self.graph.get_state(self.config)
-        assert "env_review" in (snapshot.next or []), \
-            f"制图通过后应先停在环境确认门，实际 next={snapshot.next}"
-        assert snapshot.values.get("env_preflight") is not None  # 预检报告已落 checkpoint
-        list(self.graph.stream(Command(resume="confirm"), self.config, stream_mode="updates"))
-        # 清单路由门必弹（空库跳过）
-        list(self.graph.stream(Command(resume={"decision": "skip"}), self.config, stream_mode="updates"))
-
-        # 2. 到达终审 review 后 reject
         snapshot = self.graph.get_state(self.config)
         assert "review" in (snapshot.next or [])
+
+        # 2. 到达终审 review 后 reject
         list(self.graph.stream(Command(resume="reject"), self.config, stream_mode="updates"))
 
-        # 3. 应该回退到 code_gen → test_gen → 再次到达 review
+        # 3. 应回退到 code_gen → test_gen → 再次到达 review
         snapshot = self.graph.get_state(self.config)
         next_nodes = snapshot.next or []
         assert "review" in next_nodes, f"reject 后应再次到达 review，实际 next={next_nodes}"
@@ -258,22 +229,13 @@ class TestE2EExecutionLoop:
         from devflow.config import settings as _settings
 
         monkeypatch.setattr(_settings, "TEST_SCRIPT_GEN_ENABLED", False)
-        # 1. 启动 → 过需求确认门 + 图种类门禁 → 停在制图门禁
+        # 1. 启动 → 需求确认门 → 确认后全自动跑到终审（落盘 / 设计 / 执行）
         list(self.graph.stream(self._input_state, self.config, stream_mode="updates"))
         list(self.graph.stream(Command(resume="confirm"), self.config, stream_mode="updates"))
-        list(self.graph.stream(Command(resume="flowchart"), self.config, stream_mode="updates"))
         snapshot = self.graph.get_state(self.config)
-        assert "graph_review" in (snapshot.next or [])
-
-        # 2. 制图门通过 → 环境确认门 → 清单路由门（必弹，空库跳过）→ 一路落盘/设计/执行到人工验收
-        list(self.graph.stream(Command(resume="approve"), self.config, stream_mode="updates"))
-        # 环境确认门（代码模式必弹）：自动化动手前先立测试环境档案并预检
-        snapshot = self.graph.get_state(self.config)
-        assert "env_review" in (snapshot.next or []), \
-            f"制图通过后应先停在环境确认门，实际 next={snapshot.next}"
+        assert "review" in (snapshot.next or []), \
+            f"确认需求后应自动到达终审，实际 next={snapshot.next}"
         assert snapshot.values.get("env_preflight") is not None  # 预检报告已落 checkpoint
-        list(self.graph.stream(Command(resume="confirm"), self.config, stream_mode="updates"))
-        list(self.graph.stream(Command(resume={"decision": "skip"}), self.config, stream_mode="updates"))
         vals = self.graph.get_state(self.config).values
 
         # 3. diff 已真实落盘（含备份）
@@ -332,12 +294,7 @@ class TestE2ETestFailLoop:
 
         list(graph.stream(state, config, stream_mode="updates"))
         list(graph.stream(Command(resume="confirm"), config, stream_mode="updates"))
-        list(graph.stream(Command(resume="flowchart"), config, stream_mode="updates"))
-        list(graph.stream(Command(resume="approve"), config, stream_mode="updates"))
-        # 环境确认门（代码模式必弹）→ 清单路由门（必弹，空库跳过）
-        assert "env_review" in (graph.get_state(config).next or [])
-        list(graph.stream(Command(resume="confirm"), config, stream_mode="updates"))
-        list(graph.stream(Command(resume={"decision": "skip"}), config, stream_mode="updates"))
+        assert graph.get_state(config).values.get("env_preflight") is not None
 
         snapshot = graph.get_state(config)
         assert "review" in (snapshot.next or []), "连续失败超限后应停在人工验收"

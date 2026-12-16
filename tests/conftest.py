@@ -9,6 +9,8 @@ import pytest
 
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+# 真实 llm_agent.complete（默认被 hermetic 夹具替换成 _no_agent；并发单测可显式换回 + 注入假 host）
+_ORIGINAL_LLM_COMPLETE = None
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -21,22 +23,24 @@ def _force_mock_llm_unless_live():
     if os.getenv("LLM_LIVE_TESTS"):
         yield
         return
+    import devflow.llm_agent as llm_agent
     from devflow.config import settings
+    from devflow.errors import CliNotFoundError
 
-    saved = (
-        list(settings.LLM_PROVIDERS),
-        settings.LLM_USE_MOCK_FALLBACK,
-        settings.DOC_ANALYZE_PROVIDER,
-    )
-    settings.LLM_PROVIDERS = []
+    global _ORIGINAL_LLM_COMPLETE
+    _ORIGINAL_LLM_COMPLETE = llm_agent.complete
+    saved = (settings.LLM_USE_MOCK_FALLBACK, llm_agent.complete, os.environ.get("DEVFLOW_PROVIDERS"))
     settings.LLM_USE_MOCK_FALLBACK = True
-    # 文档分析器强制本地确定性摄入（本机可能装了 opencode/pi，auto 会真起子进程）；
-    # agent 模式用例自行 monkeypatch DOC_ANALYZE_PROVIDER + devflow.doc_intake.analyze_docs
-    # （摄入编排统一走 doc_intake，符号已 from-import 到该命名空间）
-    settings.DOC_ANALYZE_PROVIDER = "local"
+
+    def _no_agent(prompt: str, *, timeout: float | None = None, session_key: str | None = None) -> str:
+        raise CliNotFoundError("测试环境禁用真实 Agent LLM 调用（Hermetic tests）")
+
+    llm_agent.complete = _no_agent
+    # 执行层 Provider 同样走 Mock：不真起 Agent 子进程（hermetic）
+    os.environ["DEVFLOW_PROVIDERS"] = "mock"
     yield
-    (settings.LLM_PROVIDERS, settings.LLM_USE_MOCK_FALLBACK,
-     settings.DOC_ANALYZE_PROVIDER) = saved
+    settings.LLM_USE_MOCK_FALLBACK, llm_agent.complete, _prev = saved
+    os.environ["DEVFLOW_PROVIDERS"] = _prev or ""
 
 
 @pytest.fixture(autouse=True)
@@ -56,9 +60,11 @@ def _isolate_global_state(tmp_path, monkeypatch):
         reset_default_token_budget,
     )
     from devflow.llm_client import reset_model_cache
+    from devflow.agent_concurrency import reset_agent_concurrency
 
     reset_all_default_breakers()
     reset_default_token_budget()
+    reset_agent_concurrency()
     reset_model_cache()
 
     # SQLite checkpoint → 每个测试独立临时文件。
@@ -72,6 +78,11 @@ def _isolate_global_state(tmp_path, monkeypatch):
 
     monkeypatch.setattr(_settings, "CHECKPOINT_SQLITE_PATH", ckpt)
     monkeypatch.setattr(_orch, "_conn", None)
+    monkeypatch.setattr(_orch, "_saver", None)
+    # 交付文档产物 → 每个测试独立临时目录（不写仓库 ./artifacts）；图示默认 Mermaid 不调 Agent
+    monkeypatch.setattr(_settings, "ARTIFACTS_DIR", tmp_path / "artifacts")
+    monkeypatch.setattr(_settings, "ARTIFACTS_AUTO", True)
+    monkeypatch.setattr(_settings, "DIAGRAM_MODE", "mermaid")
 
     # 清理已有的 dead_letter（对之前的测试残留）
     dead = DATA_DIR / "dead_letter"
@@ -83,6 +94,7 @@ def _isolate_global_state(tmp_path, monkeypatch):
     # ── post: 再重置一次（防止测试留脏数据给下一个用例）──────────
     reset_all_default_breakers()
     reset_default_token_budget()
+    reset_agent_concurrency()
     reset_model_cache()
 
 

@@ -23,3 +23,19 @@ def append_notices(existing: Any, new: list[dict[str, Any]], *, keep: int = NOTI
     """把新通知接到已有通知后面，只保留最近 keep 条（非法条目丢弃）。"""
     kept = [n for n in (existing or []) if isinstance(n, dict)]
     return (kept + [n for n in new if isinstance(n, dict)])[-keep:]
+
+
+def first_run_notice(*, env_path: Any = None) -> str | None:
+    """无 .env 时返回启动提示文案；已配置返回 None。uvicorn 启动时打印一次。"""
+    from pathlib import Path
+
+    env_path = Path(env_path) if env_path else Path(".env")
+    if env_path.exists():
+        return None
+    bar = "═" * 62
+    return (
+        f"\n{bar}\n"
+        "⚠  未检测到 .env —— 服务将以 Mock 模式运行（LLM 输出为演示数据）\n"
+        "   手动配置：cp .env.example .env 后填入 Agent 与模型配置\n"
+        f"{bar}"
+    )

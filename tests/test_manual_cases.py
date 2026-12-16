@@ -132,10 +132,6 @@ def _no_code_requirement() -> dict[str, Any]:
 # 门禁 → resume 决策（requirement_review 预置需求字段来源明确，多半直接放行不弹）
 _GATE_RESUMES: dict[str, Command] = {
     "requirement_review": Command(resume={"decision": "confirm"}),
-    "graph_type_select": Command(resume="flowchart"),
-    "graph_review": Command(resume="approve"),
-    "checklist_route_gate": Command(resume={"decision": "skip"}),
-    "feature_gate": Command(resume={"decision": "skip"}),
 }
 
 
@@ -174,12 +170,12 @@ _CASE = {"title": "无凭证用户访问订单页被重定向到登录",
 
 
 def test_add_guard_rejected_at_non_review_gate(client):
-    """非评审时机（停在图种类选择门禁）补录 → 409。"""
+    """非评审时机（停在需求确认门禁）补录 → 409。"""
     tid = _create_session(client)
     graph = build_graph_with_providers()
     config = _config(thread_id=tid)
     graph.update_state(config, {"requirement": _no_code_requirement()})
-    _drive_until(graph, config, "graph_type_select")
+    _drive_until(graph, config, "requirement_review")
     r = client.post(f"/api/sessions/{tid}/cases", json=_CASE)
     assert r.status_code == 409
     assert "评审" in r.json()["detail"]

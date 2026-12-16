@@ -75,7 +75,7 @@ def envelope_to_report(
         )
     issues = [str(x) for x in (payload.get("open_issues") or [])]
     return {
-        "session_id": session_id or f"agent-test-design:{fid}",
+        "session_id": session_id,
         "test_cases": cases,
         "run": {
             "passed": len(cases) if cases else 1,

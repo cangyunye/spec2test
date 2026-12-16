@@ -5,12 +5,12 @@
 - 权限模式由会话编译（plan / scope / build / auto），人可在轮内被问到；
 - 产物仍按既有 envelope 契约解析，失败按 DevFlowError 上抛，不静默当成功。
 
-测试设计复用 OpenCodeTestProvider 的 prompt 构建（技能契约 / feature / 清单注入），
-只把「跑一次子进程」换成「在会话里追加一轮」。
 """
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -26,10 +26,39 @@ from .base import (
     CodeSearchProvider,
     CodeSearchResult,
     QueryType,
+    TestGenProvider,
     TestReport,
 )
 from .envelope import envelope_to_report
-from .opencode import OpenCodeTestProvider, _extract_json_payload
+
+
+def _extract_json_payload(text: str) -> Any | None:
+    """从自然语言答复里抠 JSON：整段解析 → ```json 围栏 → 首尾括号截取。"""
+    t = (text or "").strip()
+    if not t:
+        return None
+    try:
+        return json.loads(t)
+    except json.JSONDecodeError:
+        pass
+    fence = re.search(r"```(?:json)?\s*(.+?)```", t, re.DOTALL)
+    if fence:
+        try:
+            return json.loads(fence.group(1).strip())
+        except json.JSONDecodeError:
+            pass
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        start, end = t.find(open_ch), t.rfind(close_ch)
+        if start != -1 and end > start:
+            try:
+                return json.loads(t[start : end + 1])
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def _clip(s: Any, limit: int) -> str:
+    return str(s or "")[:limit]
 
 
 def _json_hint(body: str) -> str:
@@ -225,52 +254,103 @@ class AgentHubEditProvider(_SessionMixin, CodeEditProvider):
         }
 
 
-class AgentHubTestProvider(OpenCodeTestProvider):
-    """阶段三：会话内测试设计；prompt 构建沿用 opencode 实现，只换传输。"""
+class AgentHubTestProvider(_SessionMixin, TestGenProvider):
+    """阶段三：会话内测试设计，产出走统一的 envelope 契约。"""
 
     name = "agent_test"
+    stage = "test"
 
-    def __init__(self) -> None:
-        # 只需要 prompt 构建 + 产物归一；CLI/HTTP 配置仅用于父类内部字段占位
-        self.bin_path = settings.AGENT_NAME
-        self.agent = settings.OPENCODE_AGENT
-        self.model = settings.AGENT_MODEL
-        self.timeout_sec = settings.AGENT_TURN_TIMEOUT_SEC
-        self.extra_args = []
+    def _build_prompt(
+        self,
+        target_symbols: list[str],
+        *,
+        logic_graph: dict[str, Any] | None,
+        requirement: dict[str, Any] | None,
+        feedback: str | None,
+        checklists: list[dict[str, str]] | None,
+        feature: dict[str, Any] | None,
+        skill_paths: list[str] | None,
+    ) -> str:
+        from ..feature_split import SKILL_ENVELOPE, build_feature_design_prompt
 
-    async def _run_opencode(
+        if feature:
+            return build_feature_design_prompt(
+                feature,
+                requirement=requirement,
+                feedback=feedback,
+                checklists=checklists,
+                skill_paths=skill_paths,
+            )
+        parts = [
+            "你是测试架构师。根据给定的目标与上下文设计测试场景组"
+            "（正向 / 反向 / 边界值 / 等价类 / 状态流转 / 场景法）。",
+            f"目标: {target_symbols}",
+            f"逻辑图: {_clip(json.dumps(logic_graph or {}, ensure_ascii=False), 4000)}",
+            f"结构化需求: {_clip(json.dumps(requirement or {}, ensure_ascii=False), 4000)}",
+        ]
+        if feedback and feedback.strip():
+            parts.append(f"上轮验收意见（必须针对性修正）: {feedback.strip()}")
+        if checklists:
+            parts.append("业务检查清单（逐条核对覆盖）:")
+            for cl in checklists:
+                parts.append(f"- [{cl.get('rel_dir', '')}] {str(cl.get('content', ''))[:1500]}")
+        parts.append(
+            "最终答复只输出一个 JSON（不要代码围栏），结构：\n"
+            + json.dumps(
+                {**SKILL_ENVELOPE, "feature_id": "F1（整单模式填 F1）"},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return "\n".join(parts)
+
+    async def generate(
         self,
         project_root: str,
-        prompt: str,
-        *,
-        session_id: str | None = None,
-        env_extra: dict[str, str] | None = None,
-    ) -> str:
-        del env_extra  # 权限由会话模式决定，不再靠子进程环境变量
-        state = agent_runtime.state_for(session_id)
-        session = agent_runtime.ensure_session(state, stage="test", project_root=project_root)
-        text, _ = await asyncio.to_thread(
-            agent_runtime.turn,
-            {"agent_session": session},
-            _with_decisions(session, prompt),
-            stage="test",
-            timeout=float(settings.AGENT_TURN_TIMEOUT_SEC),
-        )
-        return text
-
-    def _envelope_to_report(
-        self,
-        payload: dict[str, Any],
-        *,
-        feature: dict[str, Any] | None,
         target_symbols: list[str],
-        session_id: str | None,
+        *,
+        coverage_target: int = 80,
+        modified_branches_only: bool = True,
+        logic_graph: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        requirement: dict[str, Any] | None = None,
+        feedback: str | None = None,
+        checklists: list[dict[str, str]] | None = None,
+        feature: dict[str, Any] | None = None,
+        skill_paths: list[str] | None = None,
+        env_guidance: str | None = None,
+        handoff: str | None = None,
     ) -> TestReport:
+        # 仅需求模式（project_root 为空）同样走会话：Agent 没有项目也能按需求设计
+        prompt = self._build_prompt(
+            target_symbols,
+            logic_graph=logic_graph,
+            requirement=requirement,
+            feedback=feedback,
+            checklists=checklists,
+            feature=feature,
+            skill_paths=skill_paths,
+        )
+        if handoff and handoff.strip():
+            prompt = f"{handoff.strip()}\n\n{prompt}"
+        if env_guidance and env_guidance.strip():
+            prompt = f"{env_guidance.strip()}\n\n{prompt}"
+        self.last_request = {  # type: ignore[attr-defined]
+            "feature_id": (feature or {}).get("feature_id"),
+            "skill_paths": skill_paths,
+        }
+        text, sid = await self._run(project_root or ".", session_id, prompt)
+        payload = _extract_json_payload(text)
+        if not isinstance(payload, dict):
+            # 设计报告解析失败不能静默当成功 → 按可重试错误上抛
+            raise CliExitError(
+                f"测试设计 JSON 解析失败: {text[:200]}", stderr_tail=text[-200:]
+            )
         return envelope_to_report(
             payload,
             feature=feature,
             target_symbols=target_symbols,
-            session_id=session_id,
+            session_id=sid or session_id,
             source="agent session",
         )
 

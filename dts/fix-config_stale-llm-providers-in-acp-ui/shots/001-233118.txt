@@ -1,0 +1,9 @@
+$ curl http://127.0.0.1:8100/api/health
+{"llm":{"backend":"agent","mock_fallback":true},"pipeline":{"test_gen":"agent","code_search":"agent","code_edit":"agent"},"agents":{"active":"opencode","model":"","permission_mode":"build","output_dir":"output"},"checkpoint_db":{"path":"data/checkpoints.db","exists":true}}
+$ curl http://127.0.0.1:8100/api/providers  -> 404 (端点已删除)
+$ python3 -m devflow.cli check-llm
+Agent opencode · 默认模型 · ✓ 连通 · 3817ms · ok
+$ python -m devflow.llm_client invoke_json(Ping) / invoke_text
+json: {'value': 'hello'} mock=False
+text: ok
+$ pytest -q tests -> 1096 passed, 3 skipped

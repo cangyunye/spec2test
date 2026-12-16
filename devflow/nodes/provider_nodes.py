@@ -26,6 +26,7 @@ from ..notices import make_notice
 from ..providers import Providers, get_providers
 from ..resilience import DeadLetter, push_dead_letter
 from ..state import GlobalState
+from ..artifacts_docs import handoff_context
 from ..testenv import render_env_guidance
 
 logger = logging.getLogger(__name__)
@@ -306,6 +307,7 @@ def make_code_gen_node(providers: Providers | None = None):
             env_guidance=render_env_guidance(
                 state.get("env_profile"), preflight=state.get("env_preflight")
             ),
+            handoff=handoff_context(state, ("SPEC.md", "TASKS.md")),
         )
 
         try:
@@ -494,6 +496,7 @@ def make_test_gen_node(providers: Providers | None = None):
             state.get("env_profile"), preflight=state.get("env_preflight"),
             has_code=not requirement_only,
         )
+        handoff = handoff_context(state, ("SPEC.md", "CASES.md"))
 
         if features:
             map_reduce = await _run_feature_map_reduce(
@@ -507,8 +510,8 @@ def make_test_gen_node(providers: Providers | None = None):
                 checklists=checklists,
                 features=features,
                 feature_questions=feature_questions,
-                doc_manifest=state.get("doc_manifest"),
                 env_guidance=env_guidance,
+                handoff=handoff,
             )
             if map_reduce is not None:
                 report, extra_retries, failed_notes = map_reduce
@@ -539,8 +542,8 @@ def make_test_gen_node(providers: Providers | None = None):
                 requirement=req if requirement_only else None,
                 feedback=state.get("review_feedback"),
                 checklists=checklists,
-                doc_manifest=state.get("doc_manifest"),
                 env_guidance=env_guidance,
+                handoff=handoff,
             )
         except DevFlowError as e:
             return _apply_error_out(
@@ -600,8 +603,8 @@ async def _run_feature_map_reduce(
     checklists: list[dict[str, str]] | None,
     features: list[dict[str, Any]],
     feature_questions: list[dict[str, Any]],
-    doc_manifest: dict[str, Any] | None = None,
     env_guidance: str | None = None,
+    handoff: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, int], list[str]] | None:
     """feature 拆分模式的主流程。
 
@@ -690,8 +693,8 @@ async def _run_feature_map_reduce(
                     checklists=assigned.get(fid) or None,
                     feature=feature,
                     skill_paths=skill_paths or None,
-                    doc_manifest=doc_manifest,
                     env_guidance=env_guidance,
+                    handoff=handoff,
                 )
 
             # provider 异常重试 1 次，仍失败记 gap（不拖垮整单）
@@ -830,6 +833,7 @@ def _build_code_instruction(
     feedback: str | None = None,
     test_failure: str | None = None,
     env_guidance: str | None = None,
+    handoff: str | None = None,
 ) -> str:
     """把需求 + 逻辑图节点（+ 评审意见 / 上轮测试失败摘要 + 测试环境档案）拼成 instruction。"""
     label = node.get("label", "未知节点")
@@ -850,6 +854,9 @@ def _build_code_instruction(
     if env_guidance and env_guidance.strip():
         lines.append("测试环境档案（改代码必须遵守：编码口径 / 禁止事项 / 变更范围）：")
         lines.append(env_guidance.strip())
+    if handoff and handoff.strip():
+        lines.append("### 交付文档（SPEC / TASKS handoff：人可能已编辑，设计与任务以此为准）")
+        lines.append(handoff.strip())
     return "\n".join(lines)
 
 

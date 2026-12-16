@@ -38,19 +38,20 @@ def test_first_message_extracts_requirement_and_reaches_review_gate():
     assert req.get("project_context"), f"project_context 未抽取到: {req}"
 
 
-def test_confirm_then_type_gate_then_graph_generates():
-    """确认需求 → 选图种类 → mock 制图成功到 END：基本链路全程无异常。"""
+def test_confirm_then_auto_graph_and_design_then_review():
+    """确认需求 → 自动判定图种类制图 → 自动清单/测试设计 → 停在终审：基本链路全程无异常。"""
     graph = build_graph()
     config = _smoke(graph, "开发一个桌面计算器，支持四则运算与除零报错提示")
     snap = graph.get_state(config)
     assert "requirement_review" in (snap.next or [])
 
     list(graph.stream(Command(resume="confirm"), config, stream_mode="updates"))
-    assert "graph_type_select" in (graph.get_state(config).next or [])
-
-    list(graph.stream(Command(resume="flowchart"), config, stream_mode="updates"))
-    done = graph.get_state(config)
-    assert done.next == (), f"制图后流程应结束，实际 next={done.next}"
-    assert done.values.get("logic_graph"), "应产出逻辑图"
-    graph_obj = done.values["logic_graph"]
+    parked = graph.get_state(config)
+    assert "review" in (parked.next or []), f"确认后应自动跑到终审，实际 next={parked.next}"
+    assert parked.values.get("logic_graph"), "应产出逻辑图"
+    graph_obj = parked.values["logic_graph"]
     assert graph_obj.get("nodes") and graph_obj.get("edges")
+
+    list(graph.stream(Command(resume="approve"), config, stream_mode="updates"))
+    done = graph.get_state(config)
+    assert done.next == (), f"终审通过后流程应结束，实际 next={done.next}"

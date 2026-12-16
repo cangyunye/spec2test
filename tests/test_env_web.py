@@ -36,48 +36,15 @@ def test_create_session_prefills_env_profile():
     assert profile["databases"][0]["host"] == "10.0.0.5"
 
 
-def test_env_review_endpoint_pending_payload(tmp_path):
-    """把流程用 mock provider 推到环境门禁，再调载荷端点（端点只读 state，不跑图）。"""
-    from tests.test_stage3_e2e import _mock_providers
-    from tests.test_env_gate import _requirement
-
-    tid = f"wenv-{uuid.uuid4().hex[:8]}"
-    graph = build_graph_with_providers(_mock_providers())
-    cfg = _config(thread_id=tid)
-    state = {"messages": [], "requirement": _requirement(str(tmp_path))}
-    for payload in (state, Command(resume="confirm"), Command(resume="flowchart"),
-                    Command(resume="approve")):
-        list(graph.stream(payload, cfg, stream_mode="updates"))
-    assert "env_review" in (graph.get_state(cfg).next or [])
-
+def test_env_review_endpoint_gone():
+    """环境确认门禁已删除：载荷端点下线。"""
     with _client() as client:
-        body = client.get(f"/api/sessions/{tid}/env-review")
-    assert body.status_code == 200
-    payload = body.json()
-    assert payload["pending"] is True and payload["type"] == "env_review"
-    assert payload["mode"] == "with_code"
-    assert payload["automation"]["id"]
-    keys = [f["key"] for f in payload["fields"]]
-    assert "platform" in keys and "encoding" in keys
-    platform_field = next(f for f in payload["fields"] if f["key"] == "platform")
-    assert platform_field["kind"] == "select" and platform_field["options"]
-    assert platform_field["auto"] is True  # 自动填充的标出来，等人核对
-    assert payload["preflight"]["ran"] is True
+        assert client.get("/api/sessions/no-such-thread-env/env-review").status_code in (404, 405)
 
 
-def test_env_review_endpoint_missing_session():
-    with _client() as client:
-        resp = client.get("/api/sessions/no-such-thread-env/env-review")
-    assert resp.status_code == 404
-
-
-def test_env_gate_registered_and_resume_mapping():
-    assert "env_review" in _GATE_NODES
-    cmd = _gate_resume("confirm", "", "", {"platform": "windows", "encoding": "gbk"})
+def test_gate_nodes_only_two_human_gates():
+    assert _GATE_NODES == {"requirement_review", "review"}
+    cmd = _gate_resume("confirm", "", "", {"project_context": "x"})
     assert isinstance(cmd, Command)
-    assert cmd.resume == {"decision": "confirm",
-                          "fields": {"platform": "windows", "encoding": "gbk"}}
-    assert _gate_resume("skip").resume == "skip"
-    assert _gate_resume("recheck", "", "", {"toolchain": ["python"]}).resume == {
-        "decision": "recheck", "fields": {"toolchain": ["python"]},
-    }
+    assert cmd.resume == {"decision": "confirm", "fields": {"project_context": "x"}}
+    assert _gate_resume("approve").resume == "approve"

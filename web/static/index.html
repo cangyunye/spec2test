@@ -30,7 +30,7 @@
 
     <div class="top-actions">
       <button id="btnLibrary" class="chip" title="浏览 TC-CHECKLIST · testcases 检查清单（右侧抽屉）">☰ TC-CHECKLIST</button>
-      <button id="btnHealth" class="chip" title="配置状态">
+      <button id="btnHealth" class="chip" title="Agent 切换 · 运行配置">
         <span class="dot" id="healthDot"></span><span id="healthText">检测中</span>
       </button>
       <button id="btnTheme" class="icon-btn" title="切换明暗主题">◐</button>
@@ -62,14 +62,6 @@
 
       <footer class="composer">
         <div id="cfgChips" class="cfg-chips hidden"></div>
-        <!-- 文档路径确认 chip：检测到消息疑似含路径时提议显式载入（服务端不再猜聊天意图） -->
-        <div id="docChip" class="doc-chip hidden">
-          <span class="doc-chip-label">检测到文档路径</span>
-          <span class="doc-chip-actions">
-            <button id="btnDocIntake" class="doc-chip-btn primary" title="解析路径并载入文档集（等价命令行 --from-doc）">⇪ 载入文档集</button>
-            <button id="btnDocAsText" class="doc-chip-btn" title="不做文档处理，消息原样进入对话">仍按文本发送</button>
-          </span>
-        </div>
         <div class="composer-meta">
           <span id="composerHint">输入需求，回车开始</span>
           <span id="composerTimer" class="mono"></span>
@@ -79,6 +71,27 @@
           <textarea id="chatInput" rows="1" placeholder="描述你的需求，回车开始全链路…"></textarea>
           <button id="btnCfg" class="comp-btn" title="运行配置（仅在新会话创建时生效）">⚙</button>
           <button id="btnSend" class="send" title="发送（Enter）" aria-label="发送" disabled>↑</button>
+        </div>
+
+        <!-- 输入框下方：Agent / 模型 下拉（选择即对新会话生效） -->
+        <div class="agent-bar">
+          <div class="dd" id="ddAgent">
+            <button class="dd-btn" id="ddAgentBtn" aria-haspopup="listbox">
+              <span class="dd-k">Agent</span>
+              <span class="dd-v" id="ddAgentVal">读取中…</span>
+              <span class="dd-caret">▾</span>
+            </button>
+            <div class="dd-menu hidden" id="ddAgentMenu"></div>
+          </div>
+          <div class="dd" id="ddModel">
+            <button class="dd-btn" id="ddModelBtn" aria-haspopup="listbox">
+              <span class="dd-k">模型</span>
+              <span class="dd-v" id="ddModelVal">Agent 默认</span>
+              <span class="dd-caret">▾</span>
+            </button>
+            <div class="dd-menu hidden" id="ddModelMenu"></div>
+          </div>
+          <span class="agent-bar-note" id="agentBarNote">新会话生效</span>
         </div>
         <input type="file" id="fileDoc" accept=".md,.txt,.docx" hidden>
 
@@ -115,7 +128,27 @@
               <input id="fIoOut" value="" placeholder="例：结果或错误提示">
             </div>
           </div>
-          <div class="cfg-subhead">测试环境 <span class="label-hint">可选；不填也能跑，环境门禁上再核对 · 决定自动化模式与编码口径</span></div>
+          <div class="cfg-subhead">交付产物 <span class="label-hint">早期决定：是否自动生成人读文档 / 图示走什么方式（可选 · 非阻塞）</span></div>
+          <div class="field-row">
+            <div class="field">
+              <label for="fArtifactsAuto">自动生成交付文档</label>
+              <select id="fArtifactsAuto" title="SUMMARY / SPEC / CASES / TASKS 四份人读文档；关闭后仍可手动导出">
+                <option value="">默认（按服务端配置）</option>
+                <option value="1">开启（SUMMARY / SPEC / CASES / TASKS）</option>
+                <option value="0">关闭</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="fDiagramMode">设计图示</label>
+              <select id="fDiagramMode" title="Archify 通过 ACP 调 Agent 制图技能；失败 / 超时自动降级 Mermaid，不中断流程">
+                <option value="">默认（Mermaid）</option>
+                <option value="off">不需要</option>
+                <option value="mermaid">Mermaid（内嵌文本）</option>
+                <option value="archify">Archify（ACP 技能，非阻塞）</option>
+              </select>
+            </div>
+          </div>
+          <div class="cfg-subhead">测试环境 <span class="label-hint">可选；不填也能跑，流程自动预检并生成档案 · 决定自动化模式与编码口径</span></div>
           <div class="field-row">
             <div class="field">
               <label for="fEnvPlatform">目标平台</label>
@@ -237,28 +270,6 @@
   </div>
 </div>
 
-<!-- ── 上传清单文档入库模态 ─────────────────────────── -->
-<div id="importModal" class="gate-overlay hidden" role="dialog" aria-modal="true">
-  <div class="gate-panel distill-panel">
-    <header class="gate-head">
-      <span class="gate-tag mono">ASSET · 导入</span>
-      <div class="gate-head-text">
-        <h3>上传清单文档入库</h3>
-        <p id="importSub" class="mono">wiki / 验收清单 / 用例文档 → AI 按库规范归纳（确认后才写入）</p>
-      </div>
-    </header>
-    <div class="gate-body" id="importBody"></div>
-    <footer class="gate-foot">
-      <span id="importHint" class="mono distill-hint"></span>
-      <span class="spacer"></span>
-      <button id="btnImportCancel" class="btn ghost">取消</button>
-      <button id="btnImportBack" class="btn ghost hidden">← 返回调整</button>
-      <button id="btnImportGen" class="btn primary">✦ 解析预览</button>
-      <button id="btnImportCommit" class="btn primary hidden">✓ 确认写入 TC-CHECKLIST</button>
-    </footer>
-  </div>
-</div>
-
 <!-- ── 手写 Checklist 模态 ─────────────────────────── -->
 <div id="manualModal" class="gate-overlay hidden" role="dialog" aria-modal="true">
   <div class="gate-panel distill-panel">
@@ -293,7 +304,6 @@
     </header>
     <div class="gate-body" id="libraryBody"></div>
     <footer class="gate-foot">
-      <a id="libReaderFullLink" class="lib-open-link" href="/library" target="_blank" rel="noopener">在新页面打开完整清单 →</a>
       <span class="spacer"></span>
       <button id="btnLibraryClose" class="btn ghost">关闭</button>
     </footer>
@@ -336,7 +346,6 @@
   <div id="libDrawerBody" class="lib-drawer-body"></div>
   <footer class="lib-drawer-foot">
     <span id="libDrawerRoot" class="lib-drawer-root mono"></span>
-    <a class="lib-open-link" href="/library" target="_blank" rel="noopener">完整清单页 →</a>
   </footer>
 </aside>
 

@@ -4,7 +4,7 @@
 提炼出来的字段，未经用户确认不得进入下一阶段（制图）。
 
 门禁结果：
-  - confirm（可携带字段修改）→ 写回 requirement，置 requirement_confirmed=True，进 graph_type_select
+  - confirm（可携带字段修改）→ 写回 requirement，置 requirement_confirmed=True，进制图
   - reject                   → 不进下一阶段，本轮 END；用户补充需求后重新走澄清
 
 resume 值兼容：

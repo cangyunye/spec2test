@@ -1,7 +1,7 @@
-"""D5 真实 LLM 集成测试（默认跳过，需设置 LLM_LIVE_TESTS=1 + 有效 Key）。
+"""D5 真实 LLM 集成测试（默认跳过，需设置 LLM_LIVE_TESTS=1 且 Agent 已登录）。
 
 运行方式：
-  LLM_LIVE_TESTS=1 LLM_API_KEY=sk-xxx python -m pytest tests/test_live_llm.py -v
+  LLM_LIVE_TESTS=1 python -m pytest tests/test_live_llm.py -v
 
 覆盖：
   - check-llm 连通性自检返回 ok
@@ -52,9 +52,9 @@ class TestLiveCheckLlm:
     @pytest.mark.asyncio
     async def test_check_llm_reports_ok(self):
         reports = await check_llm_all()
-        assert reports, "未配置任何 LLM provider（LLM_PROVIDERS_JSON / LLM_BASE_URL）"
+        assert reports, "Agent 不可用：先完成 opencode auth login / pi 登录"
         ok = [r for r in reports if r["ok"]]
-        assert ok, f"所有 provider 不可用: {reports}"
+        assert ok, f"Agent 不可用: {reports}"
 
 
 class TestLiveGraphGenerate:

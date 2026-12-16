@@ -1,59 +1,35 @@
 """LangGraph 主流程编排。
 
-阶段一 MVP 节点与路由：
+    [START] → compress_messages → clarify_extract → clarify_validate
+                                     ↑                    │
+                                     │        ┌───────────┴───────────┐
+                            clarify_build_question      │ 无缺失
+                                     │                  ▼
+                                     │        requirement_review(门禁)
+                                     │           │ confirm        │ reject → END
+                                     │           ▼
+                                     │        graph_generate（种类按需求自动判定）
+                                     │           │ ok / retry_graph / abort
+                                     │           ▼
+                                     │        env_check（环境档案预检，非门禁）
+                                     │           │ 有代码 → code_search → graph_render → code_gen → apply_code
+                                     │           │ 无代码 → checklist_route_match（仅需求模式）
+                                     │           ▼
+                                     └──────  checklist_route_match → test_gen → test_script → test_run
+                                                                         │
+                                                                         ▼
+                                                                     review(门禁)
+                                                                  approve → END
+                                                                  reject  → 有代码回 code_gen / 无代码回 test_gen
 
-    [START]
-       │
-       ▼
- clarify_extract   ← 合并用户输入 → 更新 requirement
-       │
-       ▼
- clarify_validate  ← 纯程序校验 Schema
-       │
-    ┌──┴──┐ 有缺失？
-    │     │
-    ▼     ▼ 无缺失
-build_  compress
-question │(可选)
-    │    │
-    │    ▼
-    │ graph_type_select ← 制图前 interrupt 门禁：选逻辑图种类
-    │    │   （flowchart / sequence / state / er，选定后重制图沿用不再询问；
-    │    │     skip = 跳过制图——仅需求模式直接进测试设计，无图推进全链路）
-    │    ▼
-    │ graph_generate ──▶ [DONE: logic_graph 生成结束]
-    └──── (循环回到 clarify_extract，等待用户输入后由 stream 驱动继续)
+两道人工门禁：需求确认（requirement_review）与终审验收（review）。其余环节
+（图种类、制图评审、环境确认、清单勾选、feature 拆分）全部自动判定/自动放行。
 
-注意：多轮循环交互（需求澄清）靠外部 CLI 反复 stream(input=HumanMessage(...)) 来推进；
-LangGraph 内部不阻塞等待 I/O。
-
-──────────────────────────────────────────────────────────────────────
-阶段二/三扩展（build_graph_with_providers）：
-
-  ... graph_generate
-        │
-        ▼
-  graph_review(门禁1) ── approve ──┬─ 有代码 ──▶ env_check ─▶ env_review(环境门禁) ─▶ code_search ─▶ graph_render ─▶ code_gen
-        │                          └─ 无代码 ──▶ env_check ─▶ env_review ─▶ test_gen（仅需求模式：直接设计端到端用例）
-        └─ reject → graph_generate 重制图
-
-  env_check / env_review：需求解读之后、指导测试之前——先把「在哪测、怎么操作、
-  动哪些代码、什么不能做」立成测试环境档案并预检（工具链 / 编码 / 变更范围 / 可达性 /
-  禁止事项），人确认后再让自动化动手。仅需求模式且没有任何环境信息时静默放行。
-
-  code_gen ──▶ apply_code ──▶ test_gen ──▶ test_script ──▶ test_run ──▶ review(门禁2)
-  review reject ──┬─ 有代码 ──▶ code_gen 回修
-                 └─ 无代码 ──▶ test_gen 重新设计用例
-
-  用 make_*_node(providers) 工厂注入 Provider 实例；
-  节点函数是 async def，LangGraph 原生支持。
-
-──────────────────────────────────────────────────────────────────────
 SPEC 5.6 异常路由映射：
   route_* 返回的标签 → 下一跳：
     "retry"        → 回到前驱节点（graph 层再保险，防 @retry_with_backoff 超限）
     "abort"        → 先经 dead_letter_drain_node 落盘死信 JSONL，再 END
-    "no_results"   → 代码检索空集/不可重试错：回澄清（build_graph_with_providers）或 END（build_graph）
+    "no_results"   → 代码检索空集/不可重试错：回澄清
     "__end__"      → 直接 END
 """
 from __future__ import annotations
@@ -72,10 +48,7 @@ from .nodes import (
     clarify_validate,
     compress_messages,
     env_check_node,
-    env_review_node,
     graph_generate,
-    graph_review_node,
-    graph_type_select,
     make_apply_code_node,
     make_code_gen_node,
     make_code_search_node,
@@ -88,15 +61,12 @@ from .nodes import (
     route_after_code_apply,
     route_after_code_gen,
     route_after_code_search,
-    route_after_env_review,
-    route_after_graph_review,
     route_after_requirement_review,
     route_after_review,
     route_after_test_gen,
     route_after_test_run,
 )
-from .nodes.checklist_route import checklist_route_gate, checklist_route_match
-from .nodes.feature_split import feature_gate_node, feature_split_node
+from .nodes.checklist_route import checklist_route_match
 from .providers import Providers, get_providers
 from .resilience import dead_letter_record
 from .schemas import empty_requirement
@@ -105,8 +75,12 @@ from .state import GlobalState
 # graph 层每节点的 max 重试上限（兜底防循环；细粒度由 resilience.RetryPolicy 控制）
 _GRAPH_RETRY_CAP_PER_NODE: int = 3
 
-# SQLite 连接单例：长时间保持打开，checkpointer.setup() 负责建表
+# SQLite 连接 + 共享 checkpointer：
+#   - 连接全局复用（WAL + busy_timeout，跨进程写等待而不是立刻 locked）
+#   - checkpointer 单例共享其内部 `lock`：同一进程内所有图的 checkpoint 读写串行，
+#     不会出现多个 SqliteSaver 实例各持一把锁却共用同一连接并发写的情况
 _conn: sqlite3.Connection | None = None
+_saver: SqliteSaver | None = None
 
 
 def _get_sqlite_conn() -> sqlite3.Connection:
@@ -115,8 +89,43 @@ def _get_sqlite_conn() -> sqlite3.Connection:
     if _conn is None:
         db_path = settings.CHECKPOINT_SQLITE_PATH
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        _conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=30.0)
+        for pragma in ("PRAGMA busy_timeout=30000", "PRAGMA journal_mode=WAL",
+                       "PRAGMA synchronous=NORMAL"):
+            try:
+                conn.execute(pragma)
+            except sqlite3.Error:
+                pass  # 老库/只读文件系统等：退回默认日志模式，不阻断启动
+        _conn = conn
     return _conn
+
+
+def _get_checkpointer() -> SqliteSaver:
+    """全进程共享的 SqliteSaver（实例自带 lock，统一串行化 checkpoint 读写）。"""
+    global _saver
+    conn = _get_sqlite_conn()
+    if _saver is None or getattr(_saver, "conn", None) is not conn:
+        _saver = SqliteSaver(conn)
+        try:
+            _saver.setup()
+        except Exception:
+            pass  # 已建表则忽略
+    return _saver
+
+
+def checkpoint_lock():
+    """checkpoint 串行锁（Web 直接查/删 checkpoint 表时也走它，避免与图并发写交叉）。"""
+    return _get_checkpointer().lock
+
+
+def checkpoint_delete_thread(thread_id: str) -> None:
+    """删除会话的 checkpoint 与 writes（与图读写共用同一把锁）。"""
+    saver = _get_checkpointer()
+    with saver.lock:
+        try:
+            saver.delete_thread(thread_id)
+        except Exception:
+            pass  # 表不存在 / 旧库兼容
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -259,28 +268,11 @@ def _route_after_build_question(state: GlobalState) -> str:
     return _error_retry_or(state, "clarify_build_question", fallback_label="__end__")
 
 
-def _route_after_graph_type_select(state: GlobalState) -> str:
-    """图种类门禁后：用户选跳过制图（仅需求模式）→ 直接进清单路由+测试设计。
-
-    跳过只对无项目代码开放（graph_type_select 节点已守卫，这里再保险）：
-    代码模式的检索/渲染/生成消费图结构，没有图无法推进——即便 state 里残留
-    skip_graph=True 也强制回制图路径。
-    """
-    if state.get("skip_graph"):
-        from .schemas import has_project_code
-
-        if not has_project_code(state.get("requirement")):
-            return "skip_to_design"
-    return "generate"
-
-
 def _route_after_graph_generate(state: GlobalState) -> str:
     """制图后：成功→推进；可重试错→retry_graph；不可重试或超限→abort（落死信→END）。"""
     err = state.get("last_error")
     count = (state.get("retry_count") or {}).get("graph_generate", 0)
     if not err:
-        # 业务成功：build_graph() → __end__；build_graph_with_providers() → code_search
-        # 具体映射由两个 build_* 函数的 conditional_edges dict 分别定义，这里统一标签。
         return "ok"
     retryable = bool(state.get("last_error_retryable"))
     if retryable and count < 2:
@@ -288,17 +280,11 @@ def _route_after_graph_generate(state: GlobalState) -> str:
     return "abort"
 
 
-def _route_after_graph_review(state: GlobalState) -> str:
-    """制图门禁后按业务路由 + 是否提供项目代码分流（仅需求模式分支）：
-      rejected          → 重制图
-      with_code（有代码）→ code_search 检索
-      no_code（无代码）  → 跳过检索/生成，直接 test_gen 设计端到端测试用例
-    """
-    if route_after_graph_review(state) == "rejected":
-        return "rejected"
+def _route_after_env_check(state: GlobalState) -> str:
+    """环境预检后分流：有项目代码 → 代码检索；仅需求模式 → 清单路由 + 测试设计。"""
     from .schemas import has_project_code
 
-    return "with_code" if has_project_code(state.get("requirement")) else "no_code"
+    return "code" if has_project_code(state.get("requirement")) else "design"
 
 
 def _route_after_code_search(state: GlobalState) -> str:
@@ -383,99 +369,8 @@ def _route_after_test_run(state: GlobalState) -> str:
 
 
 def build_graph():
-    """返回一个已编译的 LangGraph（带 SQLite Checkpoint）。"""
-    # 复用全局打开的 sqlite3 连接，让 compile 后的 graph 可以跨调用持久存活
-    checkpointer = SqliteSaver(_get_sqlite_conn())
-    try:
-        checkpointer.setup()  # 建表（幂等）
-    except Exception:
-        pass  # 已建表则忽略
-
-    workflow = StateGraph(GlobalState)
-
-    # ── 注册节点 ──────────────────────────────────────
-    workflow.add_node("clarify_extract", clarify_extract)
-    workflow.add_node("clarify_validate", clarify_validate)
-    workflow.add_node("clarify_build_question", clarify_build_question)
-    workflow.add_node("compress_messages", compress_messages)
-    workflow.add_node("requirement_review", requirement_review_node)
-    workflow.add_node("graph_type_select", graph_type_select)
-    workflow.add_node("graph_generate", graph_generate)
-    workflow.add_node("dead_letter_drain", dead_letter_drain_node)
-
-    # ── 连边 + 条件路由 ────────────────────────────────
-    # 每轮先压缩热记忆（评审稿 §2.3 D3），再进入澄清抽取
-    workflow.add_edge(START, "compress_messages")
-    workflow.add_edge("compress_messages", "clarify_extract")
-
-    # extract → ok→validate / retry→extract
-    workflow.add_conditional_edges(
-        "clarify_extract",
-        _route_after_extract,
-        {
-            "ok": "clarify_validate",
-            "retry": "clarify_extract",
-        },
-    )
-
-    # validate → 三选一
-    workflow.add_conditional_edges(
-        "clarify_validate",
-        _route_after_validate,
-        {
-            "need_more_info": "clarify_build_question",
-            "info_complete": "requirement_review",  # 需求先经用户确认，再选图种类制图
-            "abort": "dead_letter_drain",
-        },
-    )
-
-    # 需求确认 → 选图种类 / 驳回则本轮 END（用户补充需求后重新澄清）
-    workflow.add_conditional_edges(
-        "requirement_review",
-        route_after_requirement_review,
-        {
-            "confirmed": "graph_type_select",
-            "rejected": END,
-        },
-    )
-
-    # 问完问题 → 本轮结束（可重试错就回 retry 本节点）
-    workflow.add_conditional_edges(
-        "clarify_build_question",
-        _route_after_build_question,
-        {
-            "__end__": END,
-            "retry": "clarify_build_question",
-        },
-    )
-
-    # abort 汇点：落死信 → END
-    workflow.add_edge("dead_letter_drain", END)
-
-    # 图种类已选定 → 制图（graph_type 未选时该节点不会走到这里：interrupt 已挂起）；
-    # 阶段一 MVP 图无下游设计环节，跳过制图 = 本轮直接结束
-    workflow.add_conditional_edges(
-        "graph_type_select",
-        _route_after_graph_type_select,
-        {
-            "generate": "graph_generate",
-            "skip_to_design": END,
-        },
-    )
-
-    # 制图结果 → 推进 / 重试 / abort
-    workflow.add_conditional_edges(
-        "graph_generate",
-        _route_after_graph_generate,
-        {
-            "ok": END,
-            "retry_graph": "graph_generate",
-            "abort": "dead_letter_drain",
-        },
-    )
-
-    graph = workflow.compile(checkpointer=checkpointer)
-    return graph
+    """唯一图（历史调用点的兼容名）：等同 build_graph_with_providers()。"""
+    return build_graph_with_providers()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -484,32 +379,26 @@ def build_graph():
 
 
 def build_graph_with_providers(providers: Providers | None = None):
-    """构建包含代码检索/渲染/生成/落盘/测试全链路的 LangGraph。
+    """构建完整流程的 LangGraph（两道门禁：需求确认 + 终审验收）。
 
-    与 build_graph() 的区别：
-      - graph_generate 后不再直接 END，而是进入制图门禁 graph_review
-      - 门禁 approve 后按是否提供项目代码分流（schemas.has_project_code）：
-          有代码 → env_check → env_review（环境门禁）→ code_search → graph_render → code_gen → apply_code → checklist_route → test_gen
-          无代码 → env_check → env_review → checklist_route → test_gen（仅需求模式：基于需求+逻辑图设计端到端测试用例）
-          （跳过制图同样经 env_check / env_review 进清单路由）
-      - checklist_route：进入测试设计前先按需求路由 .checklist 业务清单库，
-        有候选才弹确认门禁（勾选后注入用例设计）；空库/无匹配/已路由静默放行
-      - 终审 review 的 reject 同样分流：代码模式回 code_gen；仅需求模式回 test_gen
-      - Provider 驱动的阶段二/三节点 + 本地执行闭环节点（apply_code / test_run）
-      - 路由：
+    与 build_graph() 的区别：门禁 approve 后接全链路（检索/渲染/改码/落盘/脚本/执行），
+    人工只在需求确认与终审两处介入，其余节点自动推进或自动放行。
+
+    - graph_generate：图种类由 suggest_graph_types(requirement) 自动判定（首选推荐）
+    - env_check：按需求自动填充测试环境档案并预检（结果落 checkpoint，供 test_script /
+      test_run 取平台、编码、行尾、自动化模式），不再弹人工确认
+    - checklist_route_match：按需求匹配 .checklist 业务清单库，自动加载建议清单
+      进 checklist_context 供用例设计；库为空/无匹配静默跳过
+    - 路由：
           检索成功 → 渲染；检索可重试错 → retry；检索不可重试或真没结果 → 回澄清
           lint 成功 → apply_code 落盘；lint/生成可重试 → retry code_gen；超限/不可重试 → abort
-          落盘成功/降级 → test_gen；diff 坏了可回炉一次 → code_gen
-          测试设计 → test_run 真实执行；通过 → 人工验收；
+          落盘成功/降级 → checklist_route_match；diff 坏了可回炉一次 → code_gen
+          测试设计 → test_script → test_run 真实执行；通过 → 人工验收；
           失败 → 回 code_gen（带失败摘要，上限 TEST_RUN_MAX_FIX_ROUNDS）；
           超限带失败报告 → 人工验收；未执行（跳过/仅需求模式）→ 人工验收
     """
     p = providers or get_providers()
-    checkpointer = SqliteSaver(_get_sqlite_conn())
-    try:
-        checkpointer.setup()
-    except Exception:
-        pass
+    checkpointer = _get_checkpointer()
 
     workflow = StateGraph(GlobalState)
 
@@ -519,23 +408,17 @@ def build_graph_with_providers(providers: Providers | None = None):
     workflow.add_node("clarify_build_question", clarify_build_question)
     workflow.add_node("compress_messages", compress_messages)
     workflow.add_node("requirement_review", requirement_review_node)
-    workflow.add_node("graph_type_select", graph_type_select)
     workflow.add_node("graph_generate", graph_generate)
     workflow.add_node("dead_letter_drain", dead_letter_drain_node)
 
     # ── 阶段二/三 Provider 节点（工厂注入） ────────────
     workflow.add_node("code_search", make_code_search_node(p))
     workflow.add_node("graph_render", make_graph_render_node(p))
-    workflow.add_node("graph_review", graph_review_node)
-    # 测试环境档案：预检（结果落 checkpoint）+ 环境确认门禁（可就地改档案 / 重新预检）
+    # 测试环境档案：按需求自动填充 + 预检（结果落 checkpoint，供测试脚本与执行取用）
     workflow.add_node("env_check", env_check_node)
-    workflow.add_node("env_review", env_review_node)
     workflow.add_node("code_gen", make_code_gen_node(p))
     workflow.add_node("apply_code", make_apply_code_node())
     workflow.add_node("checklist_route_match", checklist_route_match)
-    workflow.add_node("checklist_route_gate", checklist_route_gate)
-    workflow.add_node("feature_split", feature_split_node)
-    workflow.add_node("feature_gate", feature_gate_node)
     workflow.add_node("test_gen", make_test_gen_node(p))
     # 用例设计之后、执行之前：按测试环境把用例翻译成可执行 pytest 套件（远程则打包交付）
     workflow.add_node("test_script", make_test_script_node())
@@ -562,17 +445,17 @@ def build_graph_with_providers(providers: Providers | None = None):
         _route_after_validate,
         {
             "need_more_info": "clarify_build_question",
-            "info_complete": "requirement_review",  # 需求先经用户确认，再选图种类制图
+            "info_complete": "requirement_review",  # 需求先经用户确认，再制图
             "abort": "dead_letter_drain",
         },
     )
 
-    # 需求确认 → 选图种类 / 驳回则本轮 END（用户补充需求后重新澄清）
+    # 需求确认 → 制图 / 驳回则本轮 END（用户补充需求后重新澄清）
     workflow.add_conditional_edges(
         "requirement_review",
         route_after_requirement_review,
         {
-            "confirmed": "graph_type_select",
+            "confirmed": "graph_generate",
             "rejected": END,
         },
     )
@@ -587,46 +470,20 @@ def build_graph_with_providers(providers: Providers | None = None):
         },
     )
 
-    # 图种类已选定 → 制图；跳过制图（仅需求模式）→ 环境门禁 → 清单路由 + 测试设计
-    workflow.add_conditional_edges(
-        "graph_type_select",
-        _route_after_graph_type_select,
-        {
-            "generate": "graph_generate",
-            "skip_to_design": "env_check",
-        },
-    )
-
-    # 制图 → 制图门禁（人工确认图↔需求对齐）→ 推进到检索 / 重试制图 / abort
+    # 制图 → 环境预检（自动）→ 有代码进检索，无代码进清单路由与测试设计
     workflow.add_conditional_edges(
         "graph_generate",
         _route_after_graph_generate,
         {
-            "ok": "graph_review",
+            "ok": "env_check",
             "retry_graph": "graph_generate",
             "abort": "dead_letter_drain",
         },
     )
-
-    # 制图门禁：approve → 环境预检 + 环境确认（两种模式都先过环境，再分流）；reject → 重制图
     workflow.add_conditional_edges(
-        "graph_review",
-        _route_after_graph_review,
+        "env_check",
+        _route_after_env_check,
         {
-            "with_code": "env_check",
-            "no_code": "env_check",  # 仅需求模式：有环境信息才弹门禁，否则静默放行
-            "rejected": "graph_generate",
-        },
-    )
-
-    # 环境预检 → 环境确认门禁：改了档案要重新预检 → 回 env_check；
-    # 确认 / 跳过 → 有代码进检索，无代码进清单路由与测试设计
-    workflow.add_edge("env_check", "env_review")
-    workflow.add_conditional_edges(
-        "env_review",
-        route_after_env_review,
-        {
-            "recheck": "env_check",
             "code": "code_search",
             "design": "checklist_route_match",
         },
@@ -670,13 +527,8 @@ def build_graph_with_providers(providers: Providers | None = None):
         },
     )
 
-    # 清单路由：match（LLM 匹配，结果落 state）→ gate（有候选才 interrupt 确认）→ 测试设计
-    workflow.add_edge("checklist_route_match", "checklist_route_gate")
-    # feature 拆分（TEST_DESIGN_MODE=feature 才产出 features；single 模式直通）→
-    # 拆分问题门禁（无 open_questions 自动放行）→ 测试设计
-    workflow.add_edge("checklist_route_gate", "feature_split")
-    workflow.add_edge("feature_split", "feature_gate")
-    workflow.add_edge("feature_gate", "test_gen")
+    # 清单路由：匹配 .checklist 并自动加载建议清单 → 测试设计
+    workflow.add_edge("checklist_route_match", "test_gen")
 
     # 测试设计完成 → 按环境生成自动化脚本 → 真实执行判定
     workflow.add_conditional_edges(
@@ -712,7 +564,7 @@ def build_graph_with_providers(providers: Providers | None = None):
         {
             "approved": END,
             "rejected": "code_gen",
-            "rejected_test": "checklist_route_match",  # 仅需求模式打回：路由已做过，节点内直接放行
+            "rejected_test": "checklist_route_match",  # 仅需求模式打回：路由已做过，节点直接放行
         },
     )
 
@@ -755,17 +607,12 @@ def initial_state() -> dict[str, Any]:
         "checklist_routed": False,
         "adopted_cases": None,
         "distill_dismissed": False,
-        "skip_graph": False,
         "features": [],
-        "feature_questions": [],
-        "doc_manifest": None,
-        "doc_index_extracted": False,
-        "doc_source_paths": [],
+        "artifact_dir": "",
+        "artifacts_auto": settings.ARTIFACTS_AUTO,
+        "diagram_mode": settings.DIAGRAM_MODE,
         "env_profile": None,            # 测试环境档案：env_check 首次进入时自动填充
         "env_preflight": None,
-        "env_confirmed": False,
-        "env_decision": None,
-        "env_errors": [],
         "last_error": None,
         "last_error_code": None,
         "last_error_retryable": False,

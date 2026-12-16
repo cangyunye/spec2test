@@ -241,12 +241,6 @@ def make_test_run_node():
             reason = (state.get("code_apply") or {}).get("reason") or "代码未落盘"
             return _finish(stage="review", executed=False, skip_reason=f"跳过执行（{reason}）")
 
-        # 环境未确认（用户在环境门禁上明确跳过）：按「配置完成才自动化」的口径，
-        # 本轮只交付用例与自动化脚本，不执行——不拿未确认的环境硬跑
-        if str(state.get("env_decision") or "") == "skip":
-            return _finish(stage="review", executed=False,
-                           skip_reason="测试环境未确认（已跳过环境确认）：本轮只交付用例与自动化脚本，不执行")
-
         # ── 自动化模式：部署形态决定本机能不能代跑 ──
         # 远程环境 / 桌面界面这类本机做不了的模式，如实带原因跳过——不假装执行过，
         # 也不硬跑一个对本环境毫无意义的 pytest 然后误判失败

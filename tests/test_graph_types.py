@@ -1,5 +1,5 @@
 """图种类选择功能：注册表/推断、mermaid_fix 多类型、多类型校验、
-graph_type_select 门禁解析、graph_generate 按种类分叉与 nodes/edges 投影。"""
+制图节点自动判定种类（pick_graph_type）、graph_generate 按种类分叉与 nodes/edges 投影。"""
 from __future__ import annotations
 
 import pytest
@@ -296,30 +296,18 @@ class TestValidateTypedGraphs:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 4. graph_type_select 门禁：resume 解析与已选放行
-# ═══════════════════════════════════════════════════════════════════
+# 4. 自动判定图种类（不再让用户选）
 
 
-class TestGraphTypeSelectNode:
-    def test_parse_choice_str_and_dict(self):
-        from devflow.nodes.graph_type import _parse_choice
+class TestPickGraphType:
+    def test_pick_picks_recommended(self):
+        from devflow.nodes.graph_gen import pick_graph_type
 
-        assert _parse_choice("sequence") == "sequence"
-        assert _parse_choice({"graph_type": "er"}) == "er"
-        assert _parse_choice({"decision": "state"}) == "state"
-        assert _parse_choice("时序图") == "sequence"
-        assert _parse_choice(None) == "flowchart"
-        assert _parse_choice("nonsense") == "flowchart"
-
-    def test_existing_graph_type_passes_through_without_interrupt(self):
-        from devflow.nodes.graph_type import graph_type_select
-
-        out = graph_type_select({"graph_type": "sequence", "requirement": {}})
-        assert out == {"current_stage": "graph"}
+        assert pick_graph_type({"project_context": "订单状态流转", "edge_cases": ["订单取消"]}) == "state"
+        assert pick_graph_type({"project_context": "一个简单的加法计算器"}) == "flowchart"
+        assert pick_graph_type(None) == "flowchart"
 
     def test_candidates_payload_shape(self):
-        from devflow.graph_types import suggest_graph_types
-
         req = {"project_context": "订单状态流转", "edge_cases": ["订单取消"]}
         cands = suggest_graph_types(req)
         for c in cands:
@@ -433,10 +421,7 @@ class TestMockDispatchByType:
 
         from devflow.nodes.graph_gen import graph_generate
 
-        # 强制 mock：清空 providers 不可行（settings 全局），直接拦 _candidates_providers
-        import devflow.llm_client as lc
-
-        monkeypatch.setattr(lc, "_candidates_providers", lambda: [])
+        # Mock 兜底已由 conftest 全局强制（Agent 调用被禁用）
         out = await asyncio.to_thread(
             graph_generate,
             {"requirement": {"project_context": "x"}, "code_context": [],
@@ -456,9 +441,6 @@ class TestMockDispatchByType:
 
         from devflow.nodes.graph_gen import graph_generate
 
-        import devflow.llm_client as lc
-
-        monkeypatch.setattr(lc, "_candidates_providers", lambda: [])
         out = await asyncio.to_thread(
             graph_generate,
             {"requirement": {"project_context": "x"}, "code_context": [],

@@ -121,9 +121,8 @@ class TestEnvSet:
         assert profile["change_scope"]["base_ref"] == "abc1234"
         assert profile["banned_tools"] == ["powershell", "pwsh"]  # 采纳「禁用 PowerShell」两件套
         assert any("PowerShell" in p for p in profile["prohibitions"])
-        # 档案变了 → 确认标记清空、下一轮重新过门禁
-        assert vals["env_confirmed"] is False and vals["env_decision"] is None
-        assert vals["env_errors"] == []
+        # 档案已落 state（重跑预检会按新指纹重算）
+        assert vals["env_profile"]["platform"] == "windows"
 
     def test_recheck_saves_report(self, tmp_path):
         (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
@@ -139,8 +138,7 @@ class TestEnvSet:
             env_set(thread_id="env-cli-5", sets=["platform=win95"], adopt=None, recheck=False)
         assert ei.value.exit_code == 1
         vals = build_graph_with_providers().get_state({"configurable": {"thread_id": "env-cli-5"}}).values
-        assert vals["env_profile"]["platform"] == "win95"  # 原样存下，由门禁要求修正
-        assert vals["env_confirmed"] is False
+        assert vals["env_profile"]["platform"] == "win95"  # 原样存下，重新预检提示修正
 
     def test_no_arguments(self, tmp_path):
         _make_session("env-cli-6", _req(str(tmp_path)))
@@ -150,20 +148,7 @@ class TestEnvSet:
 
 
 class TestAutoRunGate:
-    def test_decide_gate_records_preflight_counts(self):
-        from devflow.auto_run import decide_gate
-
-        decision, why = decide_gate("env_review", {"env_preflight": {
-            "ran": True, "counts": {"ok": 5, "warn": 2, "fail": 1},
-            "mode": {"label": "服务接口测试"},
-        }})
-        assert decision == "confirm"
-        assert "服务接口测试" in why and "1 项未通过" in why and "2 项警告" in why
-        decision, why = decide_gate("env_review", {})
-        assert decision == "confirm" and "预检未执行" in why
-
-    def test_gate_in_auto_gate_list(self):
+    def test_gate_list_only_two_human_gates(self):
         from devflow.auto_run import _GATE_NODES
 
-        assert "env_review" in _GATE_NODES
-        assert _GATE_NODES.index("graph_review") < _GATE_NODES.index("env_review")
+        assert _GATE_NODES == ("requirement_review", "review")

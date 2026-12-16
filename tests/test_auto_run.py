@@ -57,52 +57,6 @@ class TestDecideGate:
         assert decision == "confirm"
         assert "edge_cases" in rationale  # 脑补字段在理由中点名
 
-    def test_graph_type_select_default_flowchart(self):
-        # 无任何图类型关键词命中的中性需求 → 恒推荐的默认 flowchart
-        req = _req(
-            project_context="工具函数的输入校验增强",
-            io_constraints={"input": "非法参数", "output": "校验报告"},
-            edge_cases=["参数为空时给出提示"],
-            acceptance_criteria=["非法参数被拦截并生成报告"],
-        )
-        decision, rationale = decide_gate("graph_type_select", {"requirement": req})
-        assert decision == "flowchart"
-
-    def test_graph_type_select_sequence_keywords(self):
-        req = _req(project_context="微服务接口调用时序与消息交互顺序",
-                   acceptance_criteria=["接口调用顺序可追踪", "消息交互不丢"])
-        decision, rationale = decide_gate("graph_type_select", {"requirement": req})
-        assert decision == "sequence"
-        assert "推荐" in rationale
-
-    def test_graph_review_approve(self):
-        decision, _ = decide_gate("graph_review", {})
-        assert decision == "approve"
-
-    def test_checklist_route_confirm_suggested(self):
-        vals = {"checklist_route": {
-            "candidates": [
-                {"rel_dir": "payment", "name": "支付", "suggested": True,
-                 "children": [{"rel_dir": "payment/refund", "name": "退款", "suggested": True}]},
-                {"rel_dir": "user", "name": "用户", "suggested": False, "children": []},
-            ],
-        }}
-        decision, rationale = decide_gate("checklist_route_gate", vals)
-        assert decision == {"decision": "confirm", "selected": ["payment", "payment/refund"]}
-        assert "payment" in rationale
-
-    def test_checklist_route_skip_when_no_candidates(self):
-        decision, rationale = decide_gate(
-            "checklist_route_gate", {"checklist_route": {"status": "empty_library", "candidates": []}}
-        )
-        assert decision == {"decision": "skip"}
-        assert "为空" in rationale
-
-    def test_feature_gate_skip_uses_recommended(self):
-        decision, rationale = decide_gate("feature_gate", {"feature_questions": []})
-        assert decision == {"decision": "skip"}
-        assert "推荐" in rationale
-
     def test_review_approve_adopts_all_cases(self):
         vals = {"test_report": {"test_cases": [
             {"case_id": "TC-001"}, {"case_id": "TC-002"}, {"case_id": "TC-003"},

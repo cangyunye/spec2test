@@ -194,8 +194,8 @@ class TestGenProvider(CodeProvider, ABC):
         checklists: list[dict[str, str]] | None = None,
         feature: dict[str, Any] | None = None,
         skill_paths: list[str] | None = None,
-        doc_manifest: dict[str, Any] | None = None,
         env_guidance: str | None = None,
+        handoff: str | None = None,
     ) -> TestReport:
         """生成针对 target_symbols 的测试并运行，返回完整测试报告。
 
@@ -207,9 +207,9 @@ class TestGenProvider(CodeProvider, ABC):
                      None = 单次整单模式
         skill_paths: 技能执行器模式下要完整读取遵守的 SKILL.md 绝对路径列表；
                      None/[] = 不走技能，按 prompt 注入执行
-        doc_manifest: 文档目录层（doc_index 产物）。feature.doc_refs 会被解析为
-                     「引用 + 原文切片」注入派发上下文；None = 会话未挂文档目录
         env_guidance: 测试环境档案的指导文本（testenv.render_env_guidance 产出）——平台 /
                      部署形态 / 操作方式 / 数据库 / 变更文件 / 编码口径 / 禁止事项，
                      是用例「可执行」的前提；None = 会话没有环境信息
+        handoff:      人读交付文档（SPEC.md / CASES.md）正文，阶段 handoff 输入；
+                      None/空 = 无文档或未设置 artifact_dir
         """

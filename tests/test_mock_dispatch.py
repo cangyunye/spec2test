@@ -16,7 +16,6 @@ from devflow.nodes.clarify import (
     SYSTEM_PROMPT_SESSION_TITLE,
     USER_PROMPT_TEMPLATE,
 )
-from devflow.providers.llm_testgen import SYSTEM_PROMPT_TEST_DESIGN
 from devflow.schemas import empty_requirement
 
 
@@ -58,15 +57,6 @@ class TestStructuredDispatch:
         ])
         payload = out.model_dump()
         assert "nodes" in payload and "mermaid_source" in payload
-
-    @pytest.mark.asyncio
-    async def test_test_design_prompt_returns_test_design(self):
-        out = await _MockStructured().ainvoke([
-            SystemMessage(content=SYSTEM_PROMPT_TEST_DESIGN),
-            HumanMessage(content="请设计测试场景"),
-        ])
-        payload = out.model_dump()
-        assert "scenarios" in payload and "overview" in payload
 
 
 class TestTextDispatch:

@@ -29,7 +29,6 @@ from .config import settings
 from .doc_reader import read_doc  # noqa: F401 — 对外 re-export（兼容旧导入路径）
 from .errors import CLARIFY_LOOP_EXHAUSTED
 from .events import events_from_stream
-from .graph_types import suggest_graph_types
 from .state import SOURCE_INFERRED
 
 # 自动驱动循环轮数上限（6 门禁 × 重试回炉 + 脑补，实际全流程 ~15 轮内，留足余量防死循环）
@@ -45,14 +44,10 @@ _FILL_RETRY_WAIT_SEC = 20.0
 
 _sleep = asyncio.sleep  # 测试可替换
 
-# 全链路 interrupt 门禁 → 自动应答映射（与 web/server.py _GATE_NODES 一致）
+# 全链路 interrupt 门禁 → 自动应答映射（与 web/server.py _GATE_NODES 一致）：
+# 只剩需求确认与终审两道
 _GATE_NODES = (
     "requirement_review",
-    "graph_type_select",
-    "graph_review",
-    "env_review",
-    "checklist_route_gate",
-    "feature_gate",
     "review",
 )
 
@@ -98,9 +93,7 @@ def _say(console: Any, msg: str) -> None:
 def decide_gate(gate: str, vals: dict[str, Any]) -> tuple[Any, str]:
     """门禁名 + 当前 state → (resume 值, 决策理由)。
 
-    各门禁 resume 契约见对应节点 docstring：
-    requirement_review / graph_type_select / graph_review / checklist_route_gate /
-    feature_gate / review。
+    各门禁 resume 契约见对应节点 docstring：requirement_review / review。
     """
     if gate == "requirement_review":
         inferred = [
@@ -110,54 +103,6 @@ def decide_gate(gate: str, vals: dict[str, Any]) -> tuple[Any, str]:
         return "confirm", (
             "需求确认通过" + (f"（{len(inferred)} 个 AI 脑补字段已标注：{('、'.join(inferred))}）" if inferred else "")
         )
-
-    if gate == "graph_type_select":
-        cands = suggest_graph_types(vals.get("requirement"))
-        # flowchart 恒在首位作默认；非默认种类按命中数降序，取第一个达推荐阈值的
-        pick, reason = cands[0], str(cands[0].get("reason") or "默认 · 通用处理流程")
-        for c in cands[1:]:
-            if c.get("recommended"):
-                pick, reason = c, str(c.get("reason") or "")
-                break
-        return pick["id"], f"按规则推荐选择「{pick['label']}」：{reason}"
-
-    if gate == "graph_review":
-        return "approve", "制图与需求对齐检查通过（自动放行）"
-
-    if gate == "env_review":
-        pre = vals.get("env_preflight") or {}
-        counts = pre.get("counts") or {}
-        mode_label = (pre.get("mode") or {}).get("label") or "待预检"
-        if not pre.get("ran"):
-            return "confirm", f"环境门禁自动确认（{mode_label}；预检未执行：会话没有环境信息）"
-        return "confirm", (
-            f"环境门禁自动确认（{mode_label}；预检 {counts.get('ok', 0)} 项通过 / "
-            f"{counts.get('warn', 0)} 项警告 / {counts.get('fail', 0)} 项未通过）"
-        )
-
-    if gate == "checklist_route_gate":
-        route = vals.get("checklist_route") or {}
-        cands = route.get("candidates") or []
-        if not cands:
-            status = route.get("status") or "empty_library"
-            return {"decision": "skip"}, (
-                f"清单库{'为空' if status == 'empty_library' else '无匹配业务'}，跳过清单注入"
-            )
-        # 按推荐 = AI 路由预选（suggested）全采纳；缺标记时退化为全选
-        selected: list[str] = []
-        for biz in cands:
-            if biz.get("suggested", True):
-                selected.append(str(biz["rel_dir"]))
-            for sub in biz.get("children") or []:
-                if sub.get("suggested", True):
-                    selected.append(str(sub["rel_dir"]))
-        return {"decision": "confirm", "selected": selected}, (
-            f"加载 AI 路由推荐的 {len(selected)} 个业务清单：{('、'.join(selected))}"
-        )
-
-    if gate == "feature_gate":
-        # 节点语义：skip = 未回答的问题全部按 recommended 继续
-        return {"decision": "skip"}, "拆分问题全部按推荐项执行"
 
     if gate == "review":
         cases = (vals.get("test_report") or {}).get("test_cases") or []
@@ -372,10 +317,14 @@ def _render_progress(event: dict, console: Any) -> None:
 
 def _drive(graph: Any, payload: Any, config: dict[str, Any], console: Any = None) -> None:
     """推进一步并消费事件到下一个暂停点。payload = 输入 dict / Command / None。"""
-    for event in events_from_stream(
-        graph.stream(payload, config, stream_mode="updates")
-    ):
-        _render_progress(event, console)
+    from . import llm_agent
+
+    tid = str((config.get("configurable") or {}).get("thread_id") or "auto_run")
+    with llm_agent.task_scope(tid):
+        for event in events_from_stream(
+            graph.stream(payload, config, stream_mode="updates")
+        ):
+            _render_progress(event, console)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -390,70 +339,36 @@ def run_spec(
     set_env: list[str] | None = None,
     thread_id: str | None = None,
     console: Any = None,
-    api_docs: list[str] | None = None,
-    model_docs: list[str] | None = None,
+    artifacts_auto: bool | None = None,
+    diagram_mode: str | None = None,
 ) -> SpecResult:
     """一次性自动全流程：读文档 → 喂图 → 自动应答全部门禁 → 导出 CSV/MD。
 
     返回 SpecResult；无论成败都尽量落盘过程报告（ok=False 时也带已产出文件）。
-    大文档集（--api-doc/--model-doc 或正文超阈值）走 manifest 模式：澄清阶段
-    分章抽取，doc_text 退化为章节切片拼接（仅供缺口脑补兜底）。
     """
     from langchain_core.messages import HumanMessage
     from langgraph.types import Command
 
     from .config import settings
-    from .nodes.clarify import _merge_requirement
     from .orchestrator import build_graph_with_providers, initial_state
     from .cli import apply_assignments
 
     tid = thread_id or f"spec-{uuid.uuid4().hex[:8]}"
+    from .artifacts_docs import DIAGRAM_MODES, normalize_diagram_mode
+
+    if diagram_mode and str(diagram_mode).strip().lower() not in DIAGRAM_MODES:
+        raise ValueError(f"--diagram 非法：{diagram_mode}（可选 {' / '.join(DIAGRAM_MODES)}）")
     config = {"configurable": {"thread_id": tid}}
     graph = build_graph_with_providers()
     journal = SpecJournal()
 
-    # 文档摄入：复用 doc_intake 唯一编排（agent 分析优先 → 失败/超预算回退本地；
-    # 单一小需求文档原文直喂）。与 CLI new / web 聊天同源，修一处三端生效。
-    from .doc_intake import intake_corpus
+    # 文档：读成文本直接喂进去（理解交给 Agent，不再分章切片）
+    from .doc_reader import read_doc
 
-    corpus_paths = (
-        [str(doc_path)] + [str(p) for p in (api_docs or [])]
-        + [str(p) for p in (model_docs or [])]
-    )
-    intake = intake_corpus(
-        corpus_paths,
-        root=Path(settings.DOC_INDEX_ROOT) / tid,
-        max_files=max(1, settings.DOC_DIR_MAX_FILES),
-        allow_single=True,
-        min_chars=settings.DOC_INDEX_MIN_CHARS,
-    )
-    manifest: dict[str, Any] | None = intake.doc_manifest
-    doc_text = intake.doc_text
-    feed_text = intake.feed_text
-    for n in intake.notices:
-        if n["level"] == "warn":
-            _say(console, f"[yellow]![/] {n['text']}")
-        elif n["text"] != intake.feed_text:  # 回执已有 ✓ 行，不重复
-            _say(console, f"[dim]{n['text']}[/]")
-    if intake.error:
-        raise ValueError(intake.error)
-    if intake.mode == "agent":
-        _say(console, f"[green]✓[/] 已由 [bold]{intake.provider}[/] 读取并分析文档集: "
-                      f"语料约 {intake.corpus_chars} 字符 / {len(manifest['docs'])} 份文档 / "
-                      f"{len(manifest['apis'])} 接口 / {len(manifest['models'])} 模型"
-                      "（正文不进上下文）")
-        journal.record("doc_agent", provider=intake.provider, files=len(manifest["docs"]),
-                       apis=len(manifest["apis"]), models=len(manifest["models"]),
-                       corpus_chars=intake.corpus_chars)
-    elif intake.mode == "manifest":
-        _say(console, f"[green]✓[/] 已建立文档目录: [bold]{len(manifest['chapters'])} 章 / "
-                      f"{len(manifest['apis'])} 接口 / {len(manifest['models'])} 模型[/] "
-                      f"→ {manifest['root']}（分章抽取，正文不整份进上下文）")
-        journal.record("doc_index", root=manifest["root"], chapters=len(manifest["chapters"]),
-                       apis=len(manifest["apis"]), models=len(manifest["models"]))
-    else:
-        _say(console, f"[green]✓[/] 已读取需求文档: [bold]{intake.files[0]}[/]（{len(doc_text)} 字符）")
-        journal.record("doc", path=str(intake.files[0]), chars=len(doc_text))
+    doc_text = read_doc(doc_path)
+    feed_text = doc_text
+    journal.record("doc", path=str(doc_path), chars=len(doc_text))
+    _say(console, f"[green]✓[/] 已读取需求文档（{len(doc_text)} 字符）")
 
     _say(console, f"[cyan]▶[/] spec 全自动模式启动 thread_id=[bold]{tid}[/]"
                   "（无评审 · 缺口 AI 脑补 · 全按推荐 · 不写 checklist 库）")
@@ -463,28 +378,20 @@ def run_spec(
 
     try:
         state = initial_state()
+        state["artifact_dir"] = str(out_dir / tid)
+        if artifacts_auto is not None:
+            state["artifacts_auto"] = bool(artifacts_auto)
+        if diagram_mode:
+            state["diagram_mode"] = normalize_diagram_mode(diagram_mode)
         if set_fields:
             state["requirement"] = apply_assignments(state["requirement"], set_fields)
             journal.record("set", fields=set_fields)
         if set_env:
-            # 测试环境档案预填：自动模式在环境门禁上按它跑预检并自动确认
+            # 测试环境档案预填：env_check 自动按它跑预检
             from .testenv import apply_env_assignments
 
             state["env_profile"] = apply_env_assignments(None, set_env)
             journal.record("set_env", fields=set_env)
-        if intake.doc_manifest is not None:
-            state["doc_manifest"] = intake.doc_manifest
-        if intake.mode == "agent":
-            # agent 分析结果直接预填 requirement（doc_manifest 已置 extracted，
-            # 澄清阶段不再走分章抽取；validate 只追问真正缺失的字段）。
-            # --set 字段已先落地，agent 预填按合并语义压在其上（与旧顺序一致）。
-            state["requirement"] = _merge_requirement(state["requirement"], intake.requirement)
-            state["requirement_sources"] = {
-                **(state.get("requirement_sources") or {}),
-                **intake.requirement_sources,
-            }
-            state["doc_index_extracted"] = True
-            state["doc_source_paths"] = list(intake.files)
         next(graph.stream(state, config))  # 触发 initial checkpoint（与 cmd_new 同路径）
 
         # 首条消息喂入（manifest 模式 = 短文案，抽取走分章路径；普通模式 = 全文）
@@ -947,6 +854,14 @@ def export_all(
     """spec 模式导出三件套：结构化 JSON 产物 + CSV 用例 + 全过程 MD。"""
     target = out_dir / tid
     written = export_artifacts(state, target)
+    # 人读交付文档（SUMMARY / SPEC / CASES / TASKS；人工编辑保护仍然生效）
+    try:
+        from .artifacts_docs import sync_artifacts
+
+        res = sync_artifacts(tid, state, docs_dir=target, force=True)
+        written += [target / name for name in res.get("written", [])]
+    except Exception:  # noqa: BLE001 - 文档是附加交付物，失败不掩盖主产物
+        pass
 
     report = state.get("test_report") or {}
     cases = [c for c in (report.get("test_cases") or []) if isinstance(c, dict)]

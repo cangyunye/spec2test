@@ -1,34 +1,36 @@
 # QUICKSTART · 5 分钟上手
 
-> 前置：Python ≥ 3.11。本指南对应当前版本的 Web Shell 与 CLI；架构细节见 [SPEC.md](SPEC.md)。
+> 前置：Python ≥ 3.11。本指南对应当前版本的 Web Shell 与 CLI；全貌见 [README.md](README.md)。
 
-## 0. 首次启动引导（推荐）
-
-```bash
-python3 -m devflow.cli setup
-```
-
-向导自动完成首启检测与配置，全程可随时回车跳过、绝不阻塞启动：
-
-1. **检测** `.env` 是否存在、LLM Key 是否仍是占位符；
-2. **探测** mock 以外的服务后端（OpenCode / Pi / CodeGraph / Archify）；
-3. **多选安装**缺失服务——CodeGraph 从 GitHub Releases 检测最新版本并下载安装（SHA256
-   校验）；Pi 走 npm 全局安装（`npm install -g @mariozechner/pi-coding-agent`，装完需先
-   运行一次 `pi` 完成模型登录）；网络超时 / 失败 / npm 缺失时打印官方安装指引并跳过该步骤，
-   之后可自行安装；
-4. **配置 `.env`**：按已安装的服务写入各能力后端选择（只改示例默认值，不覆盖你的自定义配置）；
-5. **收尾指引**：按要求自行填入 LLM 供应商 Key 后，运行测试指令
-   （`devflow check-providers` / `devflow check-llm`），再启动服务（见下文）。
-
-只想看检测报告不交互：`python3 -m devflow.cli setup --check`。
-Web 服务启动时若未检测到 `.env`，也会打印一次性 Mock 模式提示（不影响启动）。
-
-## 1. 安装
+## 1. 安装与配置
 
 ```bash
 cd spec2autotest
 pip install -r requirements.txt
+cp .env.example .env
+opencode auth login          # 或直接运行一次 pi 完成登录
 ```
+
+DevFlow 不直连任何 LLM 供应商：澄清 / 制图 / 用例 / 脑补都在 **ACP Agent 会话**里完成，
+检索 / 改码 / 测试设计也复用同一条会话（一条流程线程一条会话）。所以没有 Key、`base_url`、
+模型池要填——模型由 Agent 本体凭据 + `AGENT_MODEL` 决定。按需在 `.env` 里调整：
+
+```bash
+DEVFLOW_AGENT=opencode                        # opencode | pi
+#AGENT_MODEL=opencode-go/deepseek-v4-flash    # 留空 = Agent 本体默认
+LLM_USE_MOCK_FALLBACK=1                       # Agent 不可用时用演示数据兜底（生产可设 0）
+DEVFLOW_PROVIDERS=agent                       # =mock 时检索/改码/用例全走 Mock（离线/CI）
+DEVFLOW_ARTIFACTS_AUTO=1                      # 阶段推进时自动同步 artifacts/<tid>/ 四份人读文档
+DEVFLOW_DIAGRAM_MODE=mermaid                  # off | mermaid（默认）| archify（ACP 技能，非阻塞）
+```
+
+自检：
+
+```bash
+python3 -m devflow.cli check-llm         # Agent 一轮最小调用（约 50 token）
+```
+
+Web 服务启动时若未检测到 `.env`，会打印一次性 Mock 模式提示（不影响启动）。
 
 ## 2. 启动 Web UI
 
@@ -40,8 +42,8 @@ python3 -m uvicorn web.server:app --port 8100
 
 启动后右上角有一个配置状态徽章：
 
-- **Mock 模式**（未配置 Key）：全流程可跑通，LLM 输出为演示数据，适合先熟悉交互；
-- **Provider 名称**：已配置真实 Key，输出为真实 LLM 结果。
+- **Agent 名称**（如 `Agent opencode`）：LLM 与执行层都走该 Agent 会话，输出为真实结果；
+- 带 **Mock 兜底** 字样：Agent 不可用时 LLM 步骤返回演示数据，流程仍可跑通。
 
 ## 3. 走通第一个全流程
 
@@ -52,143 +54,58 @@ Web 界面只有**一个输入入口**（底部输入框）：
 2. **⚙ 运行配置**（可选）：输入框右侧 ⚙ 可设置 project_root、目标模块、边界场景、验收标准等；
    这些字段**仅在新会话创建时生效**，已设置项会以 chips 显示在输入框上方，可逐个删除。
 3. **需求澄清**：AI 会针对缺失信息追问，在输入框里回答即可；顶部步骤条实时显示当前阶段。
-   - 需求**有缺口**时：首轮追问下方会弹**澄清方式选择卡**——「🧠 头脑风暴」逐条探讨（想法还模糊时用，
-     每问附候选方向与推荐，可回「你来定」让 AI 拍板）或「🔥 拷问」逐题深挖（需求已成型时用，
-     每问附推荐答案，回「同意」直接采纳）；不选也行，直接在输入框补充内容即可；
+   - 需求**有缺口**时：首轮追问下方会弹**澄清方式选择卡**——「🧠 头脑风暴」逐条探讨或
+     「🔥 拷问」逐题深挖；不选也行，直接在输入框补充内容即可；
      之后随时可用指令切换，「退出头脑风暴 / 退出拷问」回到普通列表模式；
      这两种模式下轮次上限更宽（`CLARIFY_DIALOG_MAX_ROUNDS`，默认 12）。
-   - 需求**一次说清**时：会收到「需求已足够清晰，无需再发散」的确认，直接进入制图；
-     缺口补齐的那一刻也会收到「缺口已补齐」确认。
-4. **需求确认（门禁 1/3）**：澄清完备后、制图前弹出确认窗，把需求字段逐项摊开。
-   - 每个字段标注来源：**「AI 推断」= 模型从描述里提炼/脑补的内容**（如你只说了大概流程、AI 补出的验收标准），
-     需重点核对；没有「AI 推断」标记说明该字段来自你的原话；
+4. **需求确认（门禁 1/2）**：澄清完备后、制图前弹出确认窗，把需求字段逐项摊开。
+   - 每个字段标注来源：**「AI 推断」= 模型从描述里提炼/脑补的内容**，需重点核对；
    - **只有存在 AI 推断字段时才会弹这个窗**——全字段都出自你的原话时直接放行，不打扰；
-   - 可就地修改任意字段（多行字段每行一项），点「确认需求」后**只有被改动的字段**会写回并把来源记为你的确认；
+   - 可就地修改任意字段，点「确认需求」后**只有被改动的字段**会写回；
    - 也可点「驳回，先补充需求」——本轮结束，补充描述后重新澄清，再走一次确认。
-5. **制图评审（门禁 2/3）**：逻辑图生成后弹出评审窗，左侧是需求对照、右侧是图预览。
-   - 点「查看完整产物」可收起弹窗，到主视图放大检查（滚轮缩放、拖拽平移、点节点看详情）；
-   - 有问题点「驳回」并**填写修改意见**——意见会回传给制图节点自动重制图；
-   - 没问题点「通过」进入下一阶段。
-6. **代码检索 → 代码生成 → 测试设计**：自动推进，每个节点完成都会显示耗时；代码变更以 diff 视图展示。
+5. **自动推进**：确认需求后，逻辑图（种类按需求自动判定）、环境预检、代码检索 / 生成、
+   业务清单路由、测试设计与真实执行全部自动推进，每个节点完成都会显示耗时。
    **仅需求模式**：如果不提供项目代码（⚙ 配置里不填 project_root，或澄清时说明没有现有代码），
-   制图评审通过后会**跳过代码检索与生成**，直接基于需求 + 逻辑图设计**端到端测试用例**，
-   步骤条上这两个阶段显示为划掉；人工验收驳回时会回到测试用例设计（而不是代码生成）。
-7. **人工验收（门禁 3/3）**：展示变更文件数、测试通过 / 失败、覆盖率等统计；同样可驳回带意见回修。
-8. **导出交付物**：验收通过后，测试场景表支持按层级 / 优先级 / 关键词筛选，导出 **CSV（Excel 可直接打开）/ Markdown**、一键复制；底部「导出交付物」条可打包整会话的 **Markdown 汇总 / JSON**。
+   自动跳过代码检索与生成，直接基于需求 + 逻辑图设计**端到端测试用例**；
+   人工验收驳回时会回到测试用例设计（而不是代码生成）。
+6. **人工验收（门禁 2/2）**：展示变更文件数、测试通过 / 失败、覆盖率等统计；可驳回带意见回修。
+7. **导出交付物**：验收通过后，测试场景表支持按层级 / 优先级 / 关键词筛选，导出 **CSV / Markdown**、
+   一键复制；底部「导出交付物」条可打包整会话的 **Markdown 汇总 / JSON**。
 
 其他常用操作：
 
 - **会话管理**：左侧「历史会话」点任一会话即可恢复完整上下文（对话、产物、阶段，挂起中的门禁也会弹回）；悬停点 ✕ 删除（二次确认）；
 - **＋ 新会话**：回到空态，随时开新一轮；
-- **终止 / 继续**：流程推进中输入框右侧的发送键（↑）会变成 **■ 终止**，点击即请求终止——LLM 生成阶段几乎立即停下，真实测试执行这类长节点会等当前节点跑完；终止后进度不丢，发送键变绿色 **⏵ 继续**，点击从断点续跑，刷新页面也能恢复该状态；想换方向可用对话流里的「⟲ 从此重来」回退；
+- **终止 / 继续**：流程推进中输入框右侧的发送键（↑）会变成 **■ 终止**，点击即请求终止；终止后进度不丢，发送键变绿色 **⏵ 继续**，点击从断点续跑；想换方向可用对话流里的「⟲ 从此重来」回退；
 - **◐ 主题**：右上角切换暗 / 亮双主题，自动记住偏好。
 
-## 4. 配置真实 LLM
+## 4. 执行后端与权限
 
-```bash
-cp .env.example .env
-```
-
-编辑 `.env`，任选一种方式：
-
-**方式 A：多 Provider fallback 链（推荐）**——编辑 `LLM_PROVIDERS_JSON`，填入 DeepSeek / SiliconFlow / 自建 vLLM 等 OpenAI 兼容服务的 `base_url` + `api_key` + `model`；
-
-**方式 B：单 Provider**——直接填 `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`。
-
-相关可选项：`LLM_USE_MOCK_FALLBACK=1`（真实服务全部失败时兜底为 Mock，开发期建议开启）、`LLM_TOKEN_BUDGET_DAILY`（日 token 预算，0 不限）。
-
-改完重启服务生效。自检：
-
-```bash
-python3 -m devflow.cli check-providers   # 各后端可用性一键自检
-python3 -m devflow.cli check-llm         # LLM 连通性检查
-```
-
-> ⚠️ 仓库历史提交中出现过的测试 Key 已吊销，不可使用，请配置自己的 Key。
-
-### 可选：接入外部编码 Agent（OpenCode / Pi）
-
-DevFlow 只做**编排**（需求澄清、逻辑图、门禁、状态权威、产物交付）；「读代码 / 改代码 /
-跑测试」这类专业活交给外部编码 Agent——它们是专业 skill 与「代码检索 → 修改 → lint / 测试
-修复」轮询的载体，在目标项目里循环到产出可接受的产物，再以结构化结果交回 DevFlow。
-
-- **可替换**：换 Agent（如 OpenCode → Pi）、换版本、换模型只改 `.env` 的 `*_PROVIDER`
-  与 `PI_*` 配置，编排、门禁、checkpoint 与前端都不动；
-- **可对比**：同一份需求换后端各跑一遍，用相同的门禁流程与产物结构比较不同 Agent 的实际
-  效果（用例质量、改动幅度、lint / 测试通过率）；
-- **不接也能跑**：默认主路径是 LLM 直连 + 本地 pytest 真实执行，未配置时 Mock 降级。
-
-```bash
-# 例：检索交给 codegraph，写代码 / 写测试交给 pi
-CODE_SEARCH_PROVIDER=codegraph
-CODE_EDIT_PROVIDER=pi
-TEST_GEN_PROVIDER=pi
-```
-
-各能力可选后端：代码检索 `codegraph | opencode | pi | mock`，代码生成 `opencode | pi | mock`，
-测试生成 `opencode | pi | llm | mock`，制图渲染 `archify | mermaid | mock`。
-未配置后端时全流程仍可跑通（Mock 降级 + LLM 直连）。
-
-### 执行后端与模型选择：Agent 会话（ACP）
-
-**决定权在 `.env` 的 `DEVFLOW_AGENT` + 三个 `*_PROVIDER` 变量**。检索、改码、测试设计
-都在**同一条 Agent 会话**里追加轮次（一条流程线程一条会话），上下文跨阶段连续：
-
-| `.env` 变量 | 值 → 实际通道 | 说明 |
-|---|---|---|
-| `CODE_SEARCH_PROVIDER` | `agent`（默认）→ **ACP 会话** | 会话内做代码检索，返回结构化命中 |
-| `CODE_EDIT_PROVIDER` | `agent`（默认）→ **ACP 会话** | Agent 就地改文件，变更清单 + git diff 进 `apply_code` 门禁 |
-| `TEST_GEN_PROVIDER` | `agent`（默认）→ **ACP 会话** | 复用同一会话，测试设计 prompt 契约不变 |
-| 任意 | `codegraph` / `pi` / `llm` / `mock` | 仍可单独替换某一能力 |
-
-`DEVFLOW_AGENT=opencode|pi` 选执行体，`AGENT_MODEL` 选模型（Web 顶栏「Agent」面板可搜可刷新）。
-**没有 serve HTTP 通道了**：旧 `OPENCODE_BASE_URL` / `OPENCODE_API_TOKEN` 会被忽略，
-鉴权由 Agent 本体管理（`opencode auth login`，Pi 直接运行 `pi` 登录）。
+检索、改码、测试设计全部走**同一条 Agent 会话**（`devflow/providers/agenthub.py`），
+上下文跨阶段连续；制图走 Archify（Node/CLI 缺失时自动回退 Mermaid 文本）；
+`DEVFLOW_PROVIDERS=mock` 时全部换 Mock。`DEVFLOW_AGENT=opencode|pi` 选执行体，
+`AGENT_MODEL` 选模型（Web 顶栏「Agent」面板可搜可刷新）。鉴权由 Agent 本体管理
+（`opencode auth login`，Pi 直接运行 `pi` 登录）。
 
 **权限四态**（`DEVFLOW_AGENT_PERMISSION_MODE`）：`plan` 只读 / `scope` 只写需求产出目录
 （`AGENT_OUTPUT_DIR/<序号>-<名称>/`）/ `build` 项目读写（默认）/ `auto` 全自动（须显式选，
 结果标「未获人工确认」）。权限请求与 Agent 提问会推到 Web/CLI；超时按拒绝/取消收尾，
-不会静默放行。注意：**Agent 默认可能不请求权限**（OpenCode 默认 build 直接写盘），
-要逐次确认需设 `AGENT_CONFIRM_WRITES=1` 或 Agent 本体 `permission.*=ask`。
+不会静默放行。要逐次确认写入需设 `AGENT_CONFIRM_WRITES=1` 或 Agent 本体 `permission.*=ask`。
 
-**判断/自查当前实际走的谁**：
-
-```bash
-grep -E "^(CODE_|TEST_GEN|PI_|OPENCODE_)" .env   # 跑之前：直接看路由与模型配置
-python3 -m devflow.cli check-providers            # 跑之前：探测各后端（opencode 一行做 ACP 握手 + 临时会话）
-# 手动复现 DevFlow 的调用并让 agent 回显实际模型：
-pi --provider opencode-go --model "opencode-go/deepseek-v4-flash" \
-   --no-session --no-tools --mode json --print "hi"        # 看 message.provider / message.model
-opencode run --format json -m "opencode-go/deepseek-v4-flash" "hi"   # 事件流含 tokens/cost
-```
-
-运行中看事件流：每个阶段完成都有 provider 事件（`✓ 本阶段由 pi · <model> 完成` /
-`↯ 供应商 xxx 失败 → 切换下一个`）；事后看产物（`test_report.json` 的 `session_id`、
-`devflow spec` MD 报告的决策时间线）。
-
-**opencode 不用 serve 的命令行用法**（与上表 `TEST_GEN_PROVIDER=opencode` 同源）：
-
-```bash
-opencode run -m "opencode-go/deepseek-v4-flash" --dir /path/to/project "任务"  # 指定项目
-opencode run -m "..." --agent test-designer "任务"      # 指定技能 agent
-opencode run --continue "继续"                          # 续跑上一会话
-```
-
-传不存在的模型名会直接报错而非静默回落，`-m` 是硬约束。
+运行中看事件流：每个阶段完成都有 Agent 事件（`✓ 本阶段由 opencode · <model> 完成`）；
+事后看产物（`test_report.json` 的 `session_id`、`devflow spec` MD 报告的决策时间线）。
 
 ## 5. CLI 用法（与 Web 共享会话数据）
 
 ```bash
-python3 -m devflow.cli setup                  # 首次启动引导（检测 → 多选安装 → 配 .env → 测试指引）
-python3 -m devflow.cli new                    # 新会话（澄清 → 制图）
-python3 -m devflow.cli new --full             # 新会话（全链路到验收）
-python3 -m devflow.cli new --full --from-doc requirements.md   # 从文档读取需求
+python3 -m devflow.cli new                    # 新会话（澄清 → 需求确认 → 制图 → 代码/用例 → 终审）
+python3 -m devflow.cli new --from-doc requirements.md   # 从文档读取需求（直接读文本喂入）
+python3 -m devflow.cli new --diagram archify --artifacts # 可选：ACP 调 Agent 出图 / 自动生成交付文档
 python3 -m devflow.cli spec requirements.md   # 一次性自动全流程（无评审，导出 CSV + 过程 MD）
 python3 -m devflow.cli resume <thread_id>     # 断点续跑
 python3 -m devflow.cli list                   # 列出所有会话
 python3 -m devflow.cli export <thread_id>     # 导出产物到 ./artifacts/<thread_id>/
-python3 -m devflow.cli check-providers        # 各后端可用性自检（不发真实调用）
-python3 -m devflow.cli check-llm              # LLM 供应商连通性测试
+python3 -m devflow.cli check-llm              # Agent 一轮最小调用
 ```
 
 会话内命令：`:export` 导出产物、`:reset` 重开、`:quit` 退出。Web 与 CLI 共用 `data/checkpoints.db`，一边创建的会话另一边可以继续。
@@ -205,26 +122,23 @@ python3 -m devflow.cli spec requirements.docx --out ./artifacts
 
 行为约定（与交互模式共用同一张图，只是驱动方式不同）：
 
-- **全部门禁自动按推荐通过**：图种类取规则推荐、清单路由加载 AI 预选、feature 拆分问题按推荐项执行、验收自动采纳全部用例；
+- **两道门禁自动通过**：需求确认放行，验收自动采纳全部用例；其余节点本就自动推进；
 - **需求文档信息不足时由 AI 脑补**：缺口字段由 LLM 给出最佳推断值，来源标 `inferred`，报告中逐字段标注「AI 脑补的最佳选择」（LLM 全挂走 mock 兜底时另行警示）；
-- **产物落盘 `./artifacts/<thread_id>/`**：`casecraft-tests-<tid>.csv`（11 列用例表，Excel 可直接打开）、`casecraft-spec-<tid>.md`（全过程报告：需求清单+脑补标注、门禁自动决策时间线、逻辑图、用例明细、测试执行结果）、以及 `requirement.json` / `logic_graph.*` 等结构化产物；
+- **产物落盘 `./artifacts/<thread_id>/`**：`casecraft-tests-<tid>.csv`（11 列用例表）、`casecraft-spec-<tid>.md`（全过程报告）、以及 `requirement.json` / `logic_graph.*` 等结构化产物；
 - **不写 checklist 库**：跳过了人工用例过滤步骤，本会话产物不会沉淀进 `.checklist`；
   若想复用这批用例，可 `devflow cases import artifacts/<tid>/casecraft-tests-<tid>.csv`
   回灌用例库，再 `devflow checklist distill --business <目录>` 独立沉淀入库；
-- 会话照常落 checkpoint，事后可 `devflow resume <thread_id> --full` 回看与继续。
+- 会话照常落 checkpoint，事后可 `devflow resume <thread_id>` 回看与继续。
 
 ## 6. 常见问题
 
 | 现象 | 原因与处理 |
 |------|-----------|
-| 页面右上角显示「Mock 模式」 | 未配置 Key，LLM 输出为演示数据；运行 `devflow setup` 向导或按第 4 节配置后重启 |
-| 报 LLM 调用失败 / 401 / 余额 | Key 无效或欠费；检查 `.env`，运行 `check-providers` 定位 |
+| 页面右上角显示「Mock 兜底」 | Agent 不可用，LLM 步骤输出演示数据；先 `opencode auth login`（或 `pi` 登录），再 `check-llm` 自检 |
+| 报 LLM 调用失败 / 401 | Agent 登录凭据过期；重新 `opencode auth login`（或 `pi` 登录），再 `check-llm` 定位 |
 | 8000 端口被占 | 换端口启动：`--port 8100`（任意空闲端口均可） |
-| 代码检索始终 0 条 / mock | 真实检索需部署 CodeGraph 并在目标项目 `codegraph init` 建索引（见 `.env.example`） |
+| 代码检索始终 0 条 / mock | 检查 `DEVFLOW_PROVIDERS` 是否被设为 `mock`；真实执行需 Agent 可用且项目根可读 |
 | 想彻底重跑某会话 | 左侧会话悬停 ✕ 删除（同时清理 checkpoint），再新建 |
-| 想换 / 对比不同 Agent 的效果 | 改 `.env` 的 `CODE_EDIT_PROVIDER` / `TEST_GEN_PROVIDER`（如 `pi`）后重启，同一需求重跑即可；详见第 4 节末「可选：接入外部编码 Agent」 |
+| 想换 Agent / 模型 | 改 `.env` 的 `DEVFLOW_AGENT` / `AGENT_MODEL`（或 Web 顶栏 Agent 面板切换）后重启/新建会话即可 |
 | 依赖报错 No module named fastapi/uvicorn | `pip install -r requirements.txt`（Web 依赖已含在内） |
-| pi 提示未登录 / `pi auth check` 显示 not_ready，但我明明配置了 | pi 里 `opencode` 与 `opencode-go` 是**两个独立条目**：`pi auth check --provider opencode` 与 `--provider opencode-go` 分别检测。交互界面 `/login` 配的通常是 `opencode-go`（zen go 网关）。DevFlow 用 `PI_PROVIDER` 显式指定，只要所配条目 ready 即可，另一个条目未配置不影响 |
-| opencode go 套餐的模型到底有没有在被使用？ | 在用，且分两层：LLM 层（澄清/制图/用例/脑补）直连 zen go 端点（`check-llm` 可见各模型连通）；执行层（检索/改码/测试）经 pi 或 opencode 命令行用同一套凭据。自查命令见第 4 节末「执行后端与模型选择」 |
-| 在 agent 界面里配的自定义供应商/模型，会影响 DevFlow 的调用吗？ | 不会。DevFlow 调 pi / opencode CLI 时显式传 `--provider` / `--model`（取自 `.env`），硬性覆盖 agent 默认配置。唯一例外：`PI_PROVIDER` / `PI_MODEL` 清空时不传参，pi 会落到其内置默认（google）——这两行必配 |
-| 不想开 `opencode serve`，命令行能指定供应商和模型吗？ | 能：`opencode run -m "provider/model" "任务"`（官方无头入口），可加 `--dir` 指定项目、`--agent` 指定技能、`--continue` 续跑；传错模型名会直接报错，不会静默回落。DevFlow 的 `TEST_GEN_PROVIDER=opencode` 走的就是这条通道（模型由 `OPENCODE_MODEL` 指定） |
+| Agent 用哪个模型？ | `.env` 的 `AGENT_MODEL`（`provider/model`）；留空则用 Agent 本体默认。Web 顶栏 Agent 面板可搜索切换（对新建会话生效） |

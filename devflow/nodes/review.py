@@ -24,7 +24,13 @@ from langgraph.types import interrupt
 
 from ..schemas import has_project_code
 from ..state import GlobalState
-from .graph_review import _parse_decision
+
+
+def _parse_decision(resume: Any) -> tuple[str, str | None]:
+    """resume 值 → (decision, comment)。兼容 str 与 dict 两种形态。"""
+    if isinstance(resume, dict):
+        return str(resume.get("decision") or ""), (resume.get("comment") or "").strip() or None
+    return str(resume or ""), None
 
 
 def review_node(state: GlobalState) -> dict[str, Any]:

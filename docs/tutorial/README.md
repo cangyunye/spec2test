@@ -3,6 +3,9 @@
 > 本教程由真实浏览器自动化（Playwright）逐步操作生成：每个截图都是一次真实运行中的画面，
 > 需求澄清、制图、用例设计全部由 LLM（deepseek-v4-flash）实跑完成，非 Mock 数据。
 > 演示时的会话与清单库数据写入沙箱目录，未污染仓库。
+>
+> **版本说明**：截图录制于旧版（当时还有图种类选择 / 制图评审 / 清单路由 / 环境确认等环节门禁）。
+> 当前版本已把这些环节改为自动推进，只保留「需求确认」与「人工验收」两道人工门禁；其余界面与流程一致。
 
 ## 0. 准备与启动
 
@@ -22,9 +25,9 @@ python3 -m uvicorn web.server:app --port 8100   # 打开 http://127.0.0.1:8100
 | ① 输入需求 | 首页输入框 / 导入文档 / 示例需求 | 新建会话，写初始 checkpoint |
 | ② 澄清追问 | 聊天气泡多轮问答 | `clarify_extract → clarify_validate`，字段不全则 `clarify_build_question` 追问 |
 | ③ 需求确认（门禁） | 字段确认卡 | `requirement_review` interrupt，可就地修改 AI 推断字段 |
-| ④ 选择图种类 | 图种类卡片 | `graph_type_select` interrupt，规则推断推荐 |
-| ⑤ 制图评审（门禁） | Mermaid 预览 | `graph_generate`（带自愈重试）→ `graph_review` interrupt |
-| ⑥ 清单路由（门禁） | 清单勾选树 | `checklist_route_match → checklist_route_gate`（库为空时自动跳过） |
+| ④ 制图 | 逻辑图卡片 | `graph_generate`（种类按需求自动判定、带自愈重试） |
+| ⑤ 环境预检 | 环境档案卡 | `env_check` 自动预检并落 checkpoint |
+| ⑥ 清单路由 | 自动加载 | `checklist_route_match` 自动匹配并注入建议清单（无匹配静默跳过） |
 | ⑦ 测试设计 | 用例表格卡 | `test_gen`：按方法论产出用例 + 质量自检 |
 | ⑧ 人工验收（门禁） | 统计确认卡 | `review` interrupt（代码模式下 `test_run` 先跑真实 pytest） |
 | ⑨ 导出 / 沉淀 | 导出条 / 沉淀弹窗 | 导出 Markdown/JSON/CSV；沉淀写入 checklist 库，闭环 |
@@ -35,11 +38,11 @@ python3 -m uvicorn web.server:app --port 8100   # 打开 http://127.0.0.1:8100
 
 左侧是历史会话（checkpoint 持久化，刷新/重启不丢），中间大输入框就是起点：可以直接打字、点 **⇪** 导入 `.md/.txt/.docx` 需求文档、或点「✦ 用示例需求试试」。顶部进度条（stepper）会随流程推进点亮。
 
-## 3. 配置状态与供应商
+## 3. 配置状态与 Agent
 
-![配置状态](images/02-health-providers.png)
-
-顶栏右侧的配置状态 chip 点开可见供应商链与健康度：当前主供应商 deepseek，后面跟同级备用模型。调用失败会自动切换下一个供应商；鉴权类失败（401/403）直接停用该供应商，面板检测通过后自动解除。全部失败且开启 Mock 兜底时，界面右上角出现「Mock 模式」徽章。
+顶栏右侧的状态 chip 点开可见当前 Agent 与会话权限：LLM（澄清 / 制图 / 用例）与执行层
+（代码检索 / 改码 / 测试设计）都走同一条 ACP Agent 会话，没有供应商链或切换兜底。
+Agent 不可用时按 `LLM_USE_MOCK_FALLBACK` 走演示数据，徽章显示「Mock 兜底」。
 
 ## 4. 输入需求
 

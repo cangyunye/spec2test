@@ -1,18 +1,15 @@
-"""测试环境门禁（env_check → env_review）集成测试 + 档案消费（落盘 / 执行 / 指导注入）。
+"""测试环境预检（env_check 自动节点，非门禁）+ 档案消费（落盘 / 执行 / 指导注入）。
 
-覆盖：门禁弹出条件（代码模式必弹 / 仅需求模式静默放行）、确认 / 跳过 / 重新预检 /
-就地改档案 / 非法值回弹、预检缓存与崩溃可见、环节关闭回到旧行为、跳过制图路径；
-以及下游真正按档案办事：新建文件编码与行尾、自动化模式决定跑不跑、
+覆盖：预检自动落 state（不弹人工门禁）、预检缓存与崩溃可见、环节关闭、
+下游真正按档案办事：新建文件编码与行尾、自动化模式决定跑不跑、
 解释器与环境变量、三条设计链路与代码修改指令带上环境档案、编码守卫走通知渠道。
 """
 from __future__ import annotations
 
 import sys
-import uuid
 from typing import Any
 
 import pytest
-from langgraph.types import Command
 
 import devflow.preflight
 from devflow import testenv
@@ -23,12 +20,11 @@ from devflow.nodes import (
     make_test_gen_node,
     make_test_run_node,
 )
-from devflow.nodes.env_review import env_check_node, env_review_node, env_review_payload, route_after_env_review
-from devflow.orchestrator import build_graph_with_providers, initial_state
+from devflow.nodes.env_check import env_check_node
+from devflow.orchestrator import build_graph_with_providers
 from devflow.providers import MockCodeEdit, MockCodeGraphRender, MockCodeSearch, MockTestGen, Providers
 from devflow.schemas import empty_requirement
 from devflow.timetravel import CLEAR_VALUES, NODE_ORDER, downstream_fields
-from tests.test_stage3_e2e import _mock_providers
 
 LOCAL = testenv.local_platform_id()
 OTHER = "windows" if LOCAL != "windows" else "linux"
@@ -48,7 +44,7 @@ def _requirement(project_root: str = "/workspace/proj") -> dict[str, Any]:
     req.update({
         "req_type": "component_iteration",
         "project_root": project_root,
-        "project_context": "订单服务的升级，验证环境门禁",
+        "project_context": "订单服务的升级，验证环境预检",
         "target_modules": ["src/order.py"],
         "existing_code_accessible": bool(project_root),
         "io_constraints": {"input": "订单请求", "output": "处理结果"},
@@ -58,182 +54,41 @@ def _requirement(project_root: str = "/workspace/proj") -> dict[str, Any]:
     return req
 
 
-def _config() -> dict[str, Any]:
-    return {"configurable": {"thread_id": f"env-{uuid.uuid4().hex[:8]}"}}
-
-
-def _stream(graph, config, payload) -> None:
-    list(graph.stream(payload, config, stream_mode="updates"))
-
-
-def _to_env_gate(graph, config, *, project_root: str = "/workspace/proj",
-                 env_profile: dict | None = None, skip_graph: bool = False):
-    """把流程推到环境门禁前：需求确认 → 图种类 → 制图 → 制图通过。"""
-    state = initial_state()
-    state["requirement"] = _requirement(project_root)
-    if env_profile is not None:
-        state["env_profile"] = env_profile
-    _stream(graph, config, state)
-    _stream(graph, config, Command(resume="confirm"))  # 需求确认
-    if skip_graph:
-        _stream(graph, config, Command(resume={"decision": "skip"}))
-    else:
-        _stream(graph, config, Command(resume="flowchart"))
-        _stream(graph, config, Command(resume="approve"))  # 制图通过
-    return graph.get_state(config)
-
-
-def _interrupt_payload(snap) -> dict[str, Any]:
-    return snap.tasks[0].interrupts[0].value
-
-
 # ═══════════════════════════════════════════════════════════════════
-# 门禁流程
+# 预检节点（自动，不弹门禁）
 # ═══════════════════════════════════════════════════════════════════
 
-class TestGateFlow:
-    def test_code_mode_always_pops_with_preflight(self, tmp_path):
-        graph = build_graph_with_providers(_mock_providers())
-        config = _config()
-        snap = _to_env_gate(graph, config, project_root=str(tmp_path))
-        assert "env_review" in (snap.next or [])
-        vals = snap.values
-        # 档案按已知信息自动填充并标注来源；预检报告已落 checkpoint
-        assert vals["env_profile"]["platform"] == LOCAL and vals["env_profile"]["access"] == "local"
-        assert vals["env_profile"]["change_scope"]["repo"] == str(tmp_path)
-        assert "platform" in vals["env_profile"][testenv.AUTO_KEY]
-        report = vals["env_preflight"]
-        assert report["ran"] and report["mode"]["id"] == testenv.MODE_LOCAL_PYTEST
-        assert report["fingerprint"] == testenv.profile_fingerprint(vals["env_profile"], vals["requirement"])
-        payload = _interrupt_payload(snap)
-        assert payload["type"] == "env_review" and "platform" in payload["seeded"]
-        assert not vals["env_confirmed"]
+class TestEnvCheck:
+    def test_auto_seeds_profile_and_preflight(self, tmp_path):
+        out = env_check_node({"requirement": _requirement(str(tmp_path))})
+        assert out["env_profile"]
+        assert out["env_preflight"]["ran"] is True
+        assert out["current_stage"] == "search"
 
-    def test_confirm_with_fields_then_proceeds_to_code_search(self, tmp_path):
-        graph = build_graph_with_providers(_mock_providers())
-        config = _config()
-        _to_env_gate(graph, config, project_root=str(tmp_path))
-        _stream(graph, config, Command(resume={
-            "decision": "confirm",
-            "fields": {"platform": "windows", "encoding": "gbk",
-                       "databases": "name=order_test kind=mysql host=127.0.0.1 port=3306 charset=gbk",
-                       "prohibitions": ["禁止使用 PowerShell"], "banned_tools": ["PowerShell.EXE"]},
-        }))
-        snap = graph.get_state(config)
-        vals = snap.values
-        assert vals["env_confirmed"] and vals["env_decision"] == "confirm"
-        assert vals["env_profile"]["platform"] == "windows"
-        assert vals["env_profile"]["encoding"] == "gbk"
-        assert vals["env_profile"]["databases"][0]["port"] == 3306
-        assert vals["env_profile"]["banned_tools"] == ["powershell"]
-        assert "platform" not in vals["env_profile"][testenv.AUTO_KEY]  # 亲手改过 → 不再是自动探测
-        # 代码模式：环境确认后一路跑过代码检索 / 生成 / 落盘，停在清单路由门
-        assert vals["code_context"] and "checklist_route_gate" in (snap.next or [])
-        # 已确认过：节点再次经过时直接放行（回炉重跑不重复弹门禁）
-        assert env_review_node(vals) == {}
+    def test_requirement_only_without_profile_sets_stage_only(self):
+        out = env_check_node({"requirement": _requirement("")})
+        assert out == {"current_stage": "test"}
 
-    def test_skip_proceeds_without_claiming_confirmation(self, tmp_path):
-        graph = build_graph_with_providers(_mock_providers())
-        config = _config()
-        _to_env_gate(graph, config, project_root=str(tmp_path))
-        _stream(graph, config, Command(resume="skip"))
-        vals = graph.get_state(config).values
-        assert vals["env_confirmed"] and vals["env_decision"] == "skip"
-        assert vals["code_context"] and "checklist_route_gate" in (graph.get_state(config).next or [])
-
-    def test_recheck_reruns_preflight_and_pops_again(self, tmp_path):
-        graph = build_graph_with_providers(_mock_providers())
-        config = _config()
-        snap = _to_env_gate(graph, config, project_root=str(tmp_path))
-        first_fp = snap.values["env_preflight"]["fingerprint"]
-        _stream(graph, config, Command(resume={
-            "decision": "recheck", "fields": {"encoding": "utf-8", "toolchain": ["mysql"]},
-        }))
-        snap = graph.get_state(config)
-        assert "env_review" in (snap.next or [])  # 重新预检后再弹
-        assert not snap.values["env_confirmed"] and snap.values["env_decision"] == "recheck"
-        report = snap.values["env_preflight"]
-        assert report["fingerprint"] != first_fp  # 档案变了 → 报告重算
-        assert "tool.mysql" in [c["id"] for c in report["checks"]]
-        # 门禁重新挂起时 next 仍是 env_review（单次执行只有一个中断点，客户端靠 next 就能识别）
-        assert snap.tasks[0].interrupts[0].value["type"] == "env_review"
-        _stream(graph, config, Command(resume="confirm"))
-        snap = graph.get_state(config)
-        assert snap.values["env_decision"] == "confirm" and route_after_env_review(snap.values) == "code"
-
-    def test_invalid_field_bounces_back_with_errors(self, tmp_path):
-        graph = build_graph_with_providers(_mock_providers())
-        config = _config()
-        _to_env_gate(graph, config, project_root=str(tmp_path))
-        _stream(graph, config, Command(resume={
-            "decision": "confirm", "fields": {"platform": "win95", "databases": "name=x port=99999"},
-        }))
-        snap = graph.get_state(config)
-        assert "env_review" in (snap.next or [])  # 没放行：带着错误清单重新挂起
-        assert snap.values["env_decision"] == "recheck" and not snap.values["env_confirmed"]
-        errors = _interrupt_payload(snap)["errors"]
-        assert any("platform" in e for e in errors) and any("port" in e for e in errors)
-        assert route_after_env_review(snap.values) == "recheck"
-        # 非法档案不会白跑一遍预检（env_errors 非空时 env_check 直接放行回门禁）
-        assert snap.values["env_preflight"] is not None
-        # 只改对平台：端口仍然非法 → 继续带着剩下的错误回弹
-        _stream(graph, config, Command(resume={"decision": "confirm", "fields": {"platform": "windows"}}))
-        snap = graph.get_state(config)
-        errors = _interrupt_payload(snap)["errors"]
-        assert "env_review" in (snap.next or []) and len(errors) == 1 and "port" in errors[0]
-        # 全部改对 → 放行，错误清单清空
-        _stream(graph, config, Command(resume={"decision": "confirm", "fields": {"databases.0.port": 3306}}))
-        vals = graph.get_state(config).values
-        assert vals["env_confirmed"] and vals["env_decision"] == "confirm" and vals["env_errors"] == []
-        assert vals["env_profile"]["platform"] == "windows" and vals["env_profile"]["databases"][0]["port"] == 3306
-
-    def test_requirement_only_without_env_passes_silently(self):
-        graph = build_graph_with_providers(_mock_providers())
-        config = _config()
-        snap = _to_env_gate(graph, config, project_root="")
-        assert "checklist_route_gate" in (snap.next or [])  # 直接进清单路由
-        assert snap.values["env_confirmed"] and snap.values["env_decision"] == "auto"
-        assert snap.values["env_profile"] is None and snap.values["env_preflight"] is None
-
-    def test_requirement_only_with_env_profile_pops(self):
-        graph = build_graph_with_providers(_mock_providers())
-        config = _config()
-        profile = testenv.normalize_profile({"platform": "windows", "notes": "GBK 环境"})
-        snap = _to_env_gate(graph, config, project_root="", env_profile=profile)
-        assert "env_review" in (snap.next or [])
-        assert snap.values["env_preflight"]["mode"]["id"] == testenv.MODE_MANUAL
-        _stream(graph, config, Command(resume="confirm"))
-        snap = graph.get_state(config)
-        assert "checklist_route_gate" in (snap.next or [])  # 无代码 → 测试设计
-
-    def test_skip_graph_path_goes_through_env_gate(self):
-        graph = build_graph_with_providers(_mock_providers())
-        config = _config()
-        profile = testenv.normalize_profile({"platform": "windows"})
-        snap = _to_env_gate(graph, config, project_root="", skip_graph=True, env_profile=profile)
-        assert "env_review" in (snap.next or []) and snap.values["skip_graph"] is True
-
-    def test_disabled_restores_legacy_flow(self, tmp_path, monkeypatch):
+    def test_disabled_skips_preflight(self, tmp_path, monkeypatch):
         from devflow.config import settings
 
         monkeypatch.setattr(settings, "ENV_REVIEW_ENABLED", False)
-        graph = build_graph_with_providers(_mock_providers())
-        config = _config()
-        snap = _to_env_gate(graph, config, project_root=str(tmp_path))
-        assert "checklist_route_gate" in (snap.next or [])  # 不弹环境门禁
-        assert snap.values["env_preflight"] is None and snap.values["env_profile"] is None
-        assert snap.values["env_decision"] == "disabled"
+        out = env_check_node({"requirement": _requirement(str(tmp_path))})
+        assert "env_preflight" not in out and out["current_stage"] == "search"
+
+    def test_no_gate_in_graph(self):
+        nodes = set(build_graph_with_providers().get_graph().nodes)
+        assert "env_check" in nodes
+        assert "env_review" not in nodes and "graph_review" not in nodes
+        assert "graph_type_select" not in nodes
 
     def test_preflight_crash_is_visible_not_fatal(self, tmp_path, monkeypatch):
         def boom(*a, **k):
             raise RuntimeError("探测插件炸了")
 
         monkeypatch.setattr(devflow.preflight, "run_preflight", boom)
-        graph = build_graph_with_providers(_mock_providers())
-        config = _config()
-        snap = _to_env_gate(graph, config, project_root=str(tmp_path))
-        assert "env_review" in (snap.next or [])  # 流程没 abort
-        report = snap.values["env_preflight"]
+        out = env_check_node({"requirement": _requirement(str(tmp_path))})
+        report = out["env_preflight"]
         assert report["ok"] is False and report["checks"][0]["id"] == "preflight.crash"
         assert "探测插件炸了" in report["checks"][0]["detail"]
 
@@ -250,51 +105,27 @@ class TestGateFlow:
         state = {"requirement": _requirement(str(tmp_path))}
         out = env_check_node(state)
         assert "env_preflight" in out and out["env_preflight"]["ran"] and len(calls) == 1
-        assert env_check_node({**state, **out}) == {}  # 指纹没变：零重复探测
+        assert env_check_node({**state, **out}) == {"current_stage": "search"}  # 指纹没变：零重复探测
         assert len(calls) == 1
         # 项目根变了（换了被测项目）→ 重新预检
         moved = {**state, **out, "requirement": _requirement(str(tmp_path / "other"))}
         assert "env_preflight" in env_check_node(moved) and len(calls) == 2
-        # 仅需求模式且没有环境信息：什么都不做
-        assert env_check_node({"requirement": _requirement("")}) == {}
 
 
 # ═══════════════════════════════════════════════════════════════════
-# 载荷 / 路由 / 回退 / 事件
+# 回退 / 事件
 # ═══════════════════════════════════════════════════════════════════
 
 class TestPlumbing:
-    def test_payload_shape(self):
-        profile = testenv.normalize_profile({"platform": "windows", "encoding": "gbk", "notes": "x"})
-        state = {"requirement": _requirement(), "env_profile": profile, "env_preflight": None}
-        payload = env_review_payload(state)
-        assert payload["type"] == "env_review" and payload["mode"] == "with_code"
-        assert payload["summary"] == "未执行环境预检"
-        assert payload["automation"]["executable"] is False  # 非本机平台 → 本机不能代跑
-        assert testenv.AUTO_KEY not in payload["profile"]
-        assert [f["key"] for f in payload["fields"]] == [f["key"] for f in testenv.ENV_FIELD_SPEC]
-        dbs = next(f for f in payload["fields"] if f["key"] == "databases")
-        assert dbs["kind"] == "kvlist" and dbs["value"] == ""
-        assert "no_powershell" in [s["id"] for s in payload["suggestions"]]
-
-    def test_route(self):
-        assert route_after_env_review({"env_decision": "recheck", "requirement": _requirement()}) == "recheck"
-        assert route_after_env_review({"env_decision": "confirm", "requirement": _requirement()}) == "code"
-        assert route_after_env_review({"env_decision": "confirm", "requirement": _requirement("")}) == "design"
-
-    def test_timetravel_keeps_profile_but_resets_gate(self):
+    def test_timetravel_keeps_profile_but_resets_preflight(self):
         order = list(NODE_ORDER)
-        assert (order.index("graph_review") < order.index("env_check")
-                < order.index("env_review") < order.index("code_search"))
-        after_graph = downstream_fields("graph_review")
-        assert {"env_preflight", "env_confirmed", "env_decision"} <= set(after_graph)
+        assert order.index("requirement_review") < order.index("graph_generate") < order.index("env_check") < order.index("code_search")
+        after_graph = downstream_fields("graph_generate")
+        assert "env_preflight" in after_graph
         assert "env_profile" not in after_graph  # 用户事实：回退不清
-        after_check = downstream_fields("env_check")
-        assert {"env_confirmed", "env_decision", "env_errors"} <= set(after_check)
-        assert "env_preflight" not in after_check  # 是 env_check 自己的产出：回退锚点保留
+        assert "env_preflight" not in downstream_fields("env_check")  # 是 env_check 自己的产出
         assert "env_preflight" in downstream_fields("requirement_review")
-        for key in ("env_preflight", "env_confirmed", "env_decision", "env_errors"):
-            assert key in CLEAR_VALUES
+        assert "env_preflight" in CLEAR_VALUES
 
     def test_events(self):
         report = {"ran": True, "counts": {"fail": 0}, "checks": []}
@@ -461,33 +292,9 @@ GUIDE = "【测试环境档案】\n- 编码：GBK——读写文件必须保持 
 
 
 class TestPromptInjection:
-    @pytest.mark.asyncio
-    async def test_llm_direct_design_prompt(self, monkeypatch):
-        import devflow.providers.llm_testgen as lt
-
-        seen: dict[str, str] = {}
-
-        async def fake_invoke(**kw):
-            seen["prompt"] = kw["user_prompt"]
-            return {"overview": "o", "scenarios": [], "self_check": [], "summary": "s"}
-
-        monkeypatch.setattr(lt, "invoke_json", fake_invoke)
-        provider = lt.LlmTestGenProvider()
-        await provider.generate("", ["端到端"], requirement=_requirement(""), env_guidance=GUIDE)
-        assert GUIDE in seen["prompt"]
-        await provider.generate("", ["端到端"], requirement=_requirement(""))
-        assert "测试环境档案" not in seen["prompt"]
-
-    def test_opencode_prompt_whole_and_feature(self):
+    def test_feature_design_prompt_carries_env_guidance(self):
         from devflow.feature_split import build_feature_design_prompt
-        from devflow.providers.opencode import OpenCodeTestProvider
 
-        provider = OpenCodeTestProvider(bin_path="opencode")
-        base = dict(logic_graph=None, requirement=None, feedback=None, checklists=None,
-                    doc_manifest=None, env_guidance=GUIDE)
-        assert GUIDE in provider._build_prompt(["t"], feature=None, skill_paths=None, **base)
         feature = {"feature_id": "F1", "name": "下单"}
-        assert GUIDE in provider._build_prompt(["t"], feature=feature, skill_paths=None, **base)
-        # 功能点派发（opencode / pi 共用）：带档案才有这一段
         assert GUIDE not in build_feature_design_prompt(feature)
         assert GUIDE in build_feature_design_prompt(feature, env_guidance=GUIDE)
