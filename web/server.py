@@ -325,6 +325,31 @@ class CreateSession(BaseModel):
     environment_id: str = ""     # 全局部署环境文档 id（可选）
     code_repos: list[CodeRepoBindingBody] = []  # 本需求启用的代码仓库（多仓 + 显式分支）
     checklist_businesses: list[str] = []  # 新建任务显式指定的业务类型 rel_dir（空 = AI 自动路由）
+    notebook_ref: str = ""      # 需求记事本条目 "<line_id>/<entry_id>"（可选，建会话时回链时间线）
+
+
+class NotebookLineBody(BaseModel):
+    id: str = ""
+    name: str = ""
+    description: str = ""
+    body: str = ""
+
+
+class NotebookEntryBody(BaseModel):
+    title: str = ""
+    note: str = ""
+    change_type: str = "new"
+
+
+class NotebookEntryUpdate(BaseModel):
+    title: str | None = None
+    note: str | None = None
+    change_type: str | None = None
+    plan: str | None = None
+
+
+class NotebookChatBody(BaseModel):
+    message: str
 
 
 class EnvironmentNormalizeBody(BaseModel):
@@ -547,6 +572,168 @@ def _apply_case_state_plain(graph: Any, tid: str, patch: dict[str, Any]) -> None
 
 
 # ═══════════════════════════════════════════════════════════════════
+# 需求记事本（业务线 / 时间线 / 可选拷问对话与方案）
+# ═══════════════════════════════════════════════════════════════════
+
+
+@app.get("/api/notebooks")
+def api_list_notebooks() -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    root = nb.resolve_root()
+    return {"root": str(root), "lines": nb.list_lines(root=root)}
+
+
+@app.post("/api/notebooks/lines")
+def api_save_notebook_line(body: NotebookLineBody) -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    root = nb.resolve_root()
+    try:
+        if body.id.strip():
+            line = nb.update_line(
+                body.id, name=body.name, description=body.description, body=body.body, root=root
+            )
+        else:
+            line = nb.save_line(
+                "", name=body.name, description=body.description, body=body.body, root=root
+            )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    return {"line": line, "root": str(root)}
+
+
+@app.get("/api/notebooks/lines/{line_id}")
+def api_get_notebook_line(line_id: str) -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    root = nb.resolve_root()
+    try:
+        return {"line": nb.get_line(line_id, root=root), "root": str(root)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.put("/api/notebooks/lines/{line_id}")
+def api_update_notebook_line(line_id: str, body: NotebookLineBody) -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    root = nb.resolve_root()
+    try:
+        line = nb.update_line(
+            line_id, name=body.name, description=body.description, body=body.body, root=root
+        )
+        return {"line": line, "root": str(root)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.delete("/api/notebooks/lines/{line_id}")
+def api_delete_notebook_line(line_id: str) -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    if not nb.delete_line(line_id, root=nb.resolve_root()):
+        raise HTTPException(404, f"业务线不存在: {line_id}")
+    return {"deleted": line_id}
+
+
+@app.post("/api/notebooks/lines/{line_id}/entries")
+def api_create_notebook_entry(line_id: str, body: NotebookEntryBody) -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    root = nb.resolve_root()
+    try:
+        entry = nb.create_entry(
+            line_id, title=body.title, note=body.note, change_type=body.change_type, root=root
+        )
+        return {"entry": entry}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/notebooks/lines/{line_id}/entries/{entry_id}")
+def api_get_notebook_entry(line_id: str, entry_id: str) -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    try:
+        return {"entry": nb.get_entry(line_id, entry_id, root=nb.resolve_root())}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.put("/api/notebooks/lines/{line_id}/entries/{entry_id}")
+def api_update_notebook_entry(line_id: str, entry_id: str, body: NotebookEntryUpdate) -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    try:
+        entry = nb.update_entry(
+            line_id,
+            entry_id,
+            title=body.title,
+            note=body.note,
+            change_type=body.change_type,
+            plan=body.plan,
+            root=nb.resolve_root(),
+        )
+        return {"entry": entry}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.delete("/api/notebooks/lines/{line_id}/entries/{entry_id}")
+def api_delete_notebook_entry(line_id: str, entry_id: str) -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    if not nb.delete_entry(line_id, entry_id, root=nb.resolve_root()):
+        raise HTTPException(404, f"需求条目不存在: {entry_id}")
+    return {"deleted": entry_id}
+
+
+@app.post("/api/notebooks/lines/{line_id}/entries/{entry_id}/chat")
+async def api_notebook_entry_chat(line_id: str, entry_id: str, body: NotebookChatBody) -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    try:
+        return await nb.chat_entry(line_id, entry_id, body.message, root=nb.resolve_root())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"需求澄清对话失败：{e}")
+
+
+@app.post("/api/notebooks/lines/{line_id}/entries/{entry_id}/plan")
+async def api_notebook_entry_plan(line_id: str, entry_id: str) -> dict[str, Any]:
+    from devflow import notebooks as nb
+
+    try:
+        return await nb.generate_plan(line_id, entry_id, root=nb.resolve_root())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"方案生成失败：{e}")
+
+
+# ═══════════════════════════════════════════════════════════════════
 # 会话
 # ═══════════════════════════════════════════════════════════════════
 
@@ -600,10 +787,20 @@ def create_session(body: CreateSession) -> dict[str, Any]:
         except ValueError as e:
             raise HTTPException(400, str(e))
         state.update(build_binding_patch(res, state.get("requirement")))
+    notebook_ref = str(getattr(body, "notebook_ref", "") or "").strip()
+    notebook_text = ""
+    if notebook_ref:
+        from devflow import notebooks as nb
+
+        try:
+            entry, notebook_text = nb.resolve_ref_content(notebook_ref)
+            nb.link_session(entry["line_id"], entry["id"], tid)
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(400, str(e))
     # 只写初始 checkpoint，不跑任何节点（省一次空澄清 LLM 调用）；
     # 首条用户消息经由 POST /messages 推进 compress → clarify_extract
     graph.update_state(_config(thread_id=tid), state)
-    return {"thread_id": tid, "stage": "clarify"}
+    return {"thread_id": tid, "stage": "clarify", "notebook_text": notebook_text}
 
 
 def _session_title(vals: dict[str, Any]) -> str:

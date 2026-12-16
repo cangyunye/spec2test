@@ -58,6 +58,9 @@
         <button id="navAssets" class="side-nav-item" type="button">
           <span class="side-nav-ico">⛁</span><span>测试资产</span>
         </button>
+        <button id="navNotebook" class="side-nav-item" type="button">
+          <span class="side-nav-ico">📓</span><span>需求记事本</span>
+        </button>
         <button id="navEnv" class="side-nav-item" type="button">
           <span class="side-nav-ico">🌐</span><span>环境与代码源</span>
         </button>
@@ -147,6 +150,26 @@
         </div>
       </section>
 
+      <section id="notebookView" class="workbench-view hidden">
+        <div class="wb-head">
+          <div>
+            <h2>需求记事本</h2>
+            <p>业务线 / 时间线：先沉淀、拷问需求，再把清晰方案带进新会话（澄清可选，清晰文档可直接使用）</p>
+          </div>
+        </div>
+        <div class="nb-layout">
+          <aside class="nb-lines">
+            <div class="nb-lines-head">
+              <b>业务线</b>
+              <button id="nbNewLine" class="mini-btn" type="button" title="新建业务线">＋ 新建</button>
+            </div>
+            <div id="nbLineForm"></div>
+            <div id="nbLineList" class="nb-line-list"></div>
+          </aside>
+          <div id="nbMain" class="nb-main"></div>
+        </div>
+      </section>
+
       <div id="taskHeader" class="task-header hidden">
         <div class="th-main">
           <div id="taskTitle" class="th-title"></div>
@@ -171,6 +194,12 @@
             <label for="fBusiness">业务类型</label>
             <select id="fBusiness" title="从清单库选择业务类型，直接加载其检查清单指导用例设计；不选则由 AI 按需求自动判断">
               <option value="">自动判断（AI 按需求路由清单）</option>
+            </select>
+          </div>
+          <div class="nts-field">
+            <label for="fNotebook">需求记事本</label>
+            <select id="fNotebook" title="选择需求记事本条目：有方案注入方案，否则注入原始笔记；选中后会填入输入框，可编辑后发送">
+              <option value="">不使用</option>
             </select>
           </div>
           <span id="newTaskSetupHint" class="nts-hint">新建任务前置选择 · 仅创建时生效</span>
