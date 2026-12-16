@@ -85,6 +85,7 @@ LLM 与执行层都走 Agent 会话。Agent 不可用时 Mock 演示兜底；纯
 - **可配置**：全局 `.env` 的 `ARTIFACTS_DIR`、`DEVFLOW_ARTIFACTS_AUTO`、`DEVFLOW_DIAGRAM_MODE`；CLI `devflow new --artifacts/--no-artifacts --diagram off|mermaid|archify`；Web「⚙ 运行配置」在初期创建会话时即可选择是否自动生成文档与图示模式。
 - **可选图示（非阻塞）**：`mermaid` 默认内嵌；`archify` 通过 ACP 调 Agent 使用制图技能渲染到 `artifacts/<tid>/diagrams/` 并链接进 `SPEC.md`/`SUMMARY.md`。不弹门禁、不等人确认；超时/技能缺失/失败只记备注并降级 Mermaid 或跳过，不影响主流程。
 - **导出**：Web 导出条提供「老板摘要 / 设计方案 / 测试用例 / 任务清单 / 文档包」下载；CLI `devflow export` 与 `devflow spec` 一并生成到 `<out>/<tid>/`。
+- **用例导出回灌**：导出的 CSV / JSON / `CASES.md`（分节块或 Markdown 表格，人/AI 编辑后）可通过测试卡「⬆ 导入用例」导回当前会话——合并按编号更新/追加（保留采纳），或替换全部；任意自由格式 Markdown 走 AI 提取兜底。
 
 ## 业务 Checklist 库（.checklist）
 

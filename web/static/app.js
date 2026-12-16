@@ -691,7 +691,7 @@ function renderTestCard(report) {
     actions.appendChild(miniBtn("＋ 添加用例", openAddCaseModal,
       "按用例规范补录一条人工用例：表单填写或描述生成，AI 规范化后追加到末尾（编号接续，标记「人工」）"));
     actions.appendChild(miniBtn("⬆ 导入用例", () => $("caseImportFile").click(),
-      "导入编辑后的 .csv / .json（合并：按编号更新/追加，或选择替换全部）"));
+      "导入编辑后的 .csv / .json / .md（CASES.md 可直接改完导回；合并更新/追加或替换全部）"));
   }
 
   // 测试概述（总-分结构的总文档；方法论来自 doc-based/functional testcase-generator skills）

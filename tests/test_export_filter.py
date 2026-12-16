@@ -145,3 +145,70 @@ def test_import_cases_csv_merge_and_json_replace(tmp_path):
             files={"file": ("x.txt", b"abc", "text/plain")},
         )
         assert bad.status_code == 415
+
+
+def test_import_markdown_roundtrip_table_and_ai_fallback(tmp_path, monkeypatch):
+    with TestClient(app) as client:
+        tid, _state = _setup_done_session(client, tmp_path)
+
+        # 1) 导出的 CASES.md 改标题 + 追加一个新块 → 合并导入
+        md = client.get(f"/api/sessions/{tid}/export?format=cases").text
+        md = md.replace("### TC-002 · 未采纳的场景", "### TC-002 · 未采纳的场景（MD 改）")
+        md += (
+            "\n### TC-020 · Markdown 新增场景\n\n"
+            "- 优先级：P1 ｜ 类型：正向 ｜ 层级：functional ｜ 来源：人工 ｜ 回归：否\n"
+            "- 前置条件：无\n"
+            "- 输入 / 步骤：\n  1. 打开页面\n  2. 点击提交\n"
+            "- 预期结果：提交成功\n"
+            "- 数据要求：\n- 设计依据：功能:Markdown\n"
+        )
+        r = client.post(
+            f"/api/sessions/{tid}/cases/import",
+            files={"file": ("CASES.md", md.encode("utf-8"), "text/markdown")},
+            data={"replace": "false"},
+        )
+        assert r.status_code == 200, r.text
+        b = r.json()
+        # 两条已有行都按编号回写（TC-001 未变、TC-002 改标题）+ 新增 TC-020
+        assert b["updated"] == 2 and b["added"] == 1 and b["skipped"] == 0
+        cases = {c["case_id"]: c for c in b["report"]["test_cases"]}
+        assert cases["TC-002"]["title"] == "未采纳的场景（MD 改）"
+        assert cases["TC-002"]["origin"] == "manual"  # 改过的 AI 用例标人工修订
+        assert cases["TC-020"]["steps"] == "1. 打开页面\n2. 点击提交"
+        assert cases["TC-020"]["origin"] == "manual"
+        assert b["adopted_cases"] == ["TC-001"]
+        vals = build_graph_with_providers().get_state(_config(thread_id=tid)).values
+        assert any(c["case_id"] == "TC-020" for c in (vals.get("manual_cases") or []))
+
+        # 2) Markdown 表格（前端导出 MD / 汇总报告形态）→ 替换导入
+        table = (
+            "| 标识 | 层级 | 优先级 | 类型 | 标题 | 所属模块 | 前置 | 步骤 | 预期 | 依据 | 来源 |\n"
+            "|---|---|---|---|---|---|---|---|---|---|---|\n"
+            "| TC-101 | 功能 | P0 | 正向 | 表格场景 | mod | 无 | 1. x | ok | 功能 | 人工 |\n"
+        )
+        r2 = client.post(
+            f"/api/sessions/{tid}/cases/import",
+            files={"file": ("cases.md", table.encode("utf-8"), "text/markdown")},
+            data={"replace": "true"},
+        )
+        assert r2.status_code == 200, r2.text
+        b2 = r2.json()
+        assert [c["case_id"] for c in b2["report"]["test_cases"]] == ["TC-101"]
+        assert b2["report"]["test_cases"][0]["target"] == "mod"
+        assert b2["report"]["test_cases"][0]["tier"] == "functional"
+        assert b2["adopted_cases"] == []
+
+        # 3) 无法确定解析的自由格式 Markdown → AI 提取兜底（注入假实现）
+        async def fake_extract(text):
+            return ([{"case_id": "TC-900", "title": "AI 解析出的场景", "steps": "1. go",
+                      "expected": "ok", "priority": "P1", "case_type": "正向",
+                      "tier": "functional", "target": "通用"}], True)
+
+        monkeypatch.setattr("devflow.case_extract.extract_cases", fake_extract)
+        r3 = client.post(
+            f"/api/sessions/{tid}/cases/import",
+            files={"file": ("free.md", "# 自由描述\n随便写的场景".encode(), "text/markdown")},
+            data={"replace": "true"},
+        )
+        assert r3.status_code == 200, r3.text
+        assert [c["case_id"] for c in r3.json()["report"]["test_cases"]] == ["TC-900"]

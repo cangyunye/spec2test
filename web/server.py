@@ -1703,24 +1703,45 @@ async def import_session_cases(
     - replace=True：用文件内容整体替换测试场景；文件外的旧用例被移除，采纳集取交集。
     必需字段（标题 / 步骤 / 预期）不全的行跳过并计数，不污染现有用例。
     """
+    from devflow.case_markdown import cases_from_markdown
     from devflow.case_library import _cases_from_csv, _cases_from_json
 
     if not _thread_exists(tid):
         raise HTTPException(404, f"会话不存在: {tid}")
     suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in (".csv", ".json"):
-        raise HTTPException(415, f"不支持的格式 {suffix}（仅 .csv / .json）")
+    if suffix not in (".csv", ".json", ".md", ".markdown"):
+        raise HTTPException(415, f"不支持的格式 {suffix}（仅 .csv / .json / .md）")
     raw = await file.read()
     if len(raw) > 5 * 1024 * 1024:
         raise HTTPException(413, "文件超过 5MB 上限")
     try:
         text = raw.decode("utf-8-sig")
-        parsed = _cases_from_csv(text) if suffix == ".csv" else _cases_from_json(json.loads(text))
+        if suffix == ".csv":
+            parsed = _cases_from_csv(text)
+        elif suffix == ".json":
+            parsed = _cases_from_json(json.loads(text))
+        else:
+            parsed = cases_from_markdown(text)
+            if not parsed:
+                # 自由格式 Markdown：AI 提取兜底（mock 兜底编造的数据不算解析结果）
+                from devflow.case_extract import extract_cases
+
+                try:
+                    ai_cases, ok = await extract_cases(text)
+                except Exception as e:  # noqa: BLE001 - 统一给出可读的 400
+                    raise HTTPException(400, f"Markdown 未识别到用例结构，AI 解析也失败：{e}")
+                if not ok or not ai_cases:
+                    raise HTTPException(
+                        400, "Markdown 未识别到用例结构（请按导出 CASES.md 格式编辑；AI 解析不可用/无结果）"
+                    )
+                parsed = ai_cases
+    except HTTPException:
+        raise
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
         raise HTTPException(400, f"解析失败：{e}")
     parsed = [c for c in (parsed or []) if isinstance(c, dict)]
     if not parsed:
-        raise HTTPException(400, "未解析到任何测试场景（检查 CSV 表头或 JSON 结构）")
+        raise HTTPException(400, "未解析到任何测试场景（检查 CSV 表头 / JSON 结构 / CASES.md 格式）")
     lock = _tid_lock(tid)
     if lock.locked():
         raise HTTPException(409, "该会话正在推进中，请稍后再操作")
