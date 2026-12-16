@@ -612,16 +612,71 @@ _DOC_EXPORT_MAP = {
 }
 
 
+def _filtered_export_vals(
+    vals: dict[str, Any], *, adopted_only: bool, case_ids: str
+) -> tuple[dict[str, Any], bool, list[str]]:
+    """按采纳筛选导出用例：case_ids 优先 > adopted_only 用 state.adopted_cases。
+
+    返回 (vals, filtered, selected_ids)；未请求筛选时原样返回。
+    """
+    selected: list[str] | None = None
+    raw_ids = [x.strip() for x in str(case_ids or "").split(",") if x.strip()]
+    if raw_ids:
+        selected = raw_ids
+    elif adopted_only:
+        selected = [str(x) for x in (vals.get("adopted_cases") or []) if str(x).strip()]
+    if selected is None:
+        return vals, False, []
+    wanted = set(selected)
+    report = dict(vals.get("test_report") or {})
+    cases = [c for c in (report.get("test_cases") or []) if isinstance(c, dict)]
+    report["test_cases"] = [
+        c for c in cases
+        if str(c.get("case_id") or c.get("test_symbol") or "") in wanted
+    ]
+    return {**vals, "test_report": report}, True, selected
+
+
 @app.get("/api/sessions/{tid}/export")
-def export_session(tid: str, format: str = "md") -> Any:
+def export_session(
+    tid: str,
+    format: str = "md",
+    adopted_only: bool = False,
+    case_ids: str = "",
+) -> Any:
+    """导出：md/json/scripts/docs/summary/spec/cases/tasks/csv。
+
+    adopted_only=1 或 case_ids=TC-001,TC-003 时，json/md/csv/cases 仅导出选中用例。
+    """
     if not _thread_exists(tid):
         raise HTTPException(404, f"会话不存在: {tid}")
     graph = build_graph_with_providers()
     vals = graph.get_state(_config(thread_id=tid)).values or {}
+    filtered_vals, filtered, _selected = _filtered_export_vals(
+        vals, adopted_only=adopted_only, case_ids=case_ids
+    )
     if format == "json":
-        return _serialize_state(vals)  # FastAPI 自动 JSON 化
+        return _serialize_state(filtered_vals if filtered else vals)  # FastAPI 自动 JSON 化
+    if format == "csv":
+        from devflow.auto_run import cases_to_csv
+
+        cases = [c for c in ((filtered_vals.get("test_report") or {}).get("test_cases") or [])
+                 if isinstance(c, dict)]
+        return _download(
+            cases_to_csv(cases),
+            filename=f"casecraft-tests-{tid}.csv",
+            media_type="text/csv",
+        )
+    if format == "md":
+        return _download(_build_export_md(filtered_vals if filtered else vals),
+                         filename=f"casecraft-{tid}.md", media_type="text/markdown")
     if format in _DOC_EXPORT_MAP or format == "docs":
         # 显式导出：即使关掉自动同步也生成/刷新文档（仍不覆盖人改过的文档）
+        if format == "cases" and filtered:
+            from devflow.artifacts_docs import render_cases
+
+            return _download(render_cases(tid, filtered_vals),
+                             filename=f"casecraft-cases-{tid}.md", media_type="text/markdown")
         sync_artifacts(tid, vals, force=True)
         docs_dir = artifacts_dir_for(tid, vals)
         if format == "docs":
@@ -663,7 +718,7 @@ def export_session(tid: str, format: str = "md") -> Any:
             media_type="application/zip",
             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
         )
-    md = _build_export_md(vals)
+    md = _build_export_md(filtered_vals if filtered else vals)
     return _download(md, filename=f"devflow-{tid}.md", media_type="text/markdown")
 
 
@@ -1504,7 +1559,7 @@ def _manual_case_guard(graph: Any, tid: str) -> dict[str, Any]:
     has_interrupt = any(getattr(t, "interrupts", None) for t in (snap.tasks or ()))
     at_review = "review" in list(snap.next or []) and has_interrupt
     if not at_review and vals.get("current_stage") != "done":
-        raise HTTPException(409, "仅评审门禁待决或流程完成后可操作人工用例")
+        raise HTTPException(409, "仅评审门禁待决或流程完成后可操作测试场景")
     return vals
 
 
@@ -1583,7 +1638,7 @@ async def add_manual_case(tid: str, body: ManualCaseBody) -> dict[str, Any]:
 
 @app.delete("/api/sessions/{tid}/cases/{case_id}")
 async def delete_manual_case(tid: str, case_id: str) -> dict[str, Any]:
-    """删除人工补录用例（仅 origin=manual 可删）。其余编号不动（留空号保稳定）。"""
+    """删除任意测试场景（AI 生成或人工补录均可）。其余编号不动（留空号保稳定）。"""
     if not _thread_exists(tid):
         raise HTTPException(404, f"会话不存在: {tid}")
     lock = _tid_lock(tid)
@@ -1597,13 +1652,14 @@ async def delete_manual_case(tid: str, case_id: str) -> dict[str, Any]:
         target = next((c for c in cases if str(c.get("case_id") or "") == case_id), None)
         if target is None:
             raise HTTPException(404, f"用例不存在: {case_id}")
-        if target.get("origin") != "manual":
-            raise HTTPException(400, "仅人工补录用例可删除；AI 用例请在评审门禁驳回时给意见")
         report["test_cases"] = [c for c in cases if str(c.get("case_id") or "") != case_id]
         manual = [c for c in (vals.get("manual_cases") or [])
                   if isinstance(c, dict) and str(c.get("case_id") or "") != case_id]
-        await asyncio.to_thread(_apply_case_state, graph, tid,
-                                {"test_report": report, "manual_cases": manual})
+        patch: dict[str, Any] = {"test_report": report, "manual_cases": manual}
+        adopted = vals.get("adopted_cases")
+        if isinstance(adopted, list):
+            patch["adopted_cases"] = [x for x in adopted if str(x) != case_id]
+        await asyncio.to_thread(_apply_case_state, graph, tid, patch)
     _push_bus_event(tid, {"type": "artifact", "kind": "test_report", "payload": report})
     return {"deleted": case_id, "report": report}
 

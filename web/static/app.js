@@ -19,6 +19,7 @@ const S = {
   msgIds: new Set(), // 已渲染的消息 id：compress 截断会整批重发保留消息，据此去重
   pendingEdit: null, // 「编辑重发」流程中：回退完成后放回输入框的原文
   adoptSel: new Set(),      // 测试卡勾选采纳的用例 id（采纳 = 评审通过）
+  exportAdoptedOnly: false, // 导出时仅包含已采纳用例（勾选生效）
   pendingDistill: null,     // 评审通过后要弹的沉淀建议卡：null=不弹，数组=预勾选的采纳集
   distillPromptEl: null,    // 已插出的沉淀建议卡 DOM（防重复）
   stopped: false,           // 流程被用户终止停在半途（服务端 resumable）：composer 显示「⏵ 继续」
@@ -655,6 +656,29 @@ function normCase(c) {
   };
 }
 
+/* 导出筛选：仅在勾选「仅导出已采纳用例」时按 S.adoptSel 过滤；无选中则提示并中止 */
+function chooseExportCases(cases) {
+  const list = cases || [];
+  if (!S.exportAdoptedOnly) return list;
+  const ids = S.adoptSel || new Set();
+  const out = list.filter((c) => c && ids.has(c.case_id));
+  if (!out.length) {
+    toast("没有可导出的已采纳用例", "请先在测试场景卡勾选采纳，或关闭「仅导出已采纳」");
+    return null;
+  }
+  return out;
+}
+
+function exportAdoptQuery() {
+  if (!S.exportAdoptedOnly) return "";
+  const ids = [...(S.adoptSel || [])].filter(Boolean);
+  if (!ids.length) {
+    toast("没有可导出的已采纳用例", "请先在测试场景卡勾选采纳，或关闭「仅导出已采纳」");
+    return null;
+  }
+  return "&case_ids=" + encodeURIComponent(ids.join(","));
+}
+
 function renderTestCard(report) {
   S.report = report;
   const cases = (report.test_cases || []).map(normCase);
@@ -828,9 +852,18 @@ function renderTestCard(report) {
   refreshAdoptUI();
 
   // 导出
-  actions.appendChild(miniBtn("↓ CSV", () => exportTestCSV(cases), "导出 CSV（Excel 可开）"));
-  actions.appendChild(miniBtn("↓ MD", () => exportTestMD(cases, report), "导出 Markdown（总-分结构）"));
-  actions.appendChild(miniBtn("⧉ 复制", () => copyText(testToMD(cases, report), "测试用例文档已复制")));
+  actions.appendChild(miniBtn("↓ CSV", () => {
+    const list = chooseExportCases(cases);
+    if (list) exportTestCSV(list);
+  }, "导出 CSV（Excel 可开）；勾选「仅导出已采纳用例」时只导采纳集"));
+  actions.appendChild(miniBtn("↓ MD", () => {
+    const list = chooseExportCases(cases);
+    if (list) exportTestMD(list, report);
+  }, "导出 Markdown（总-分结构）；勾选「仅导出已采纳用例」时只导采纳集"));
+  actions.appendChild(miniBtn("⧉ 复制", () => {
+    const list = chooseExportCases(cases);
+    if (list) copyText(testToMD(list, report), "测试用例文档已复制");
+  }));
   if (cases.length) {
     actions.appendChild(miniBtn("☰ 沉淀", () => openDistill(report), "勾选有效用例，AI 归纳为业务检查清单入库"));
   }
@@ -1129,6 +1162,21 @@ function closeCaseDetail() {
   detailCase = null;
 }
 
+async function deleteCaseFromDetail() {
+  if (!S.tid || !detailCase?.case_id) return;
+  const id = detailCase.case_id;
+  if (!confirm(`删除测试场景 ${id}？\n删除后将不再出现在导出、采纳与后续沉淀中（其余编号留空，不重排）。`)) return;
+  try {
+    const resp = await api(`/api/sessions/${S.tid}/cases/${encodeURIComponent(id)}`, { method: "DELETE" });
+    S.adoptSel.delete(id);
+    closeCaseDetail();
+    if (resp.report) renderTestCard(resp.report);
+    toast("已删除", `${id} 已移除`);
+  } catch (err) {
+    toast("删除失败", err.message, "err");
+  }
+}
+
 function syncCaseDetailAdopt() {
   if (!detailCase) return;
   const on = S.adoptSel.has(detailCase.case_id);
@@ -1309,15 +1357,24 @@ function renderExportBar() {
   const { card } = cardShell("EXPORT · 导出交付物");
   const bar = h("div", "exportbar");
   bar.appendChild(h("span", "t", "人读交付文档（老板摘要 / 设计方案 / 测试用例 / 任务清单）+ 机器产物："));
-  const docBtn = (format, label, filename, toastLabel) => miniBtn(label, async () => {
-    const resp = await fetch(`/api/sessions/${S.tid}/export?format=${format}`);
+  const onlyWrap = h("label", "ex-only");
+  const onlyCb = h("input");
+  onlyCb.type = "checkbox";
+  onlyCb.checked = !!S.exportAdoptedOnly;
+  onlyCb.onchange = () => { S.exportAdoptedOnly = onlyCb.checked; };
+  onlyWrap.append(onlyCb, h("span", null, "仅导出已采纳用例"));
+  bar.appendChild(onlyWrap);
+  const docBtn = (format, label, filename, toastLabel, filterable = false) => miniBtn(label, async () => {
+    const q = filterable ? exportAdoptQuery() : "";
+    if (q === null) return;
+    const resp = await fetch(`/api/sessions/${S.tid}/export?format=${format}${q}`);
     if (!resp.ok) { toast("导出失败", (await resp.text()).slice(0, 140), "err"); return; }
     download(filename, await resp.text(), "text/markdown;charset=utf-8");
     toast("已导出", toastLabel);
   }, `下载 ${filename}（Markdown，可编辑后回灌继续执行）`);
   bar.appendChild(docBtn("summary", "↓ 老板摘要", `SUMMARY-${S.tid}.md`, "老板摘要"));
   bar.appendChild(docBtn("spec", "↓ 设计方案", `SPEC-${S.tid}.md`, "设计方案"));
-  bar.appendChild(docBtn("cases", "↓ 测试用例", `CASES-${S.tid}.md`, "测试用例"));
+  bar.appendChild(docBtn("cases", "↓ 测试用例", `CASES-${S.tid}.md`, "测试用例", true));
   bar.appendChild(docBtn("tasks", "↓ 任务清单", `TASKS-${S.tid}.md`, "任务清单"));
   bar.appendChild(miniBtn("↓ 文档包", async () => {
     const resp = await fetch(`/api/sessions/${S.tid}/export?format=docs`);
@@ -1326,16 +1383,25 @@ function renderExportBar() {
     toast("已导出", "交付文档包（含图示）");
   }, "zip：四份文档 + 图示目录"));
   bar.appendChild(miniBtn("↓ Markdown 汇总", async () => {
-    const resp = await fetch(`/api/sessions/${S.tid}/export?format=md`);
+    const q = exportAdoptQuery();
+    if (q === null) return;
+    const resp = await fetch(`/api/sessions/${S.tid}/export?format=md${q}`);
+    if (!resp.ok) { toast("导出失败", (await resp.text()).slice(0, 140), "err"); return; }
     download(`casecraft-${S.tid}.md`, await resp.text(), "text/markdown;charset=utf-8");
     toast("已导出", "Markdown 汇总");
   }));
   bar.appendChild(miniBtn("↓ JSON", async () => {
-    const resp = await fetch(`/api/sessions/${S.tid}/export?format=json`);
+    const q = exportAdoptQuery();
+    if (q === null) return;
+    const resp = await fetch(`/api/sessions/${S.tid}/export?format=json${q}`);
+    if (!resp.ok) { toast("导出失败", (await resp.text()).slice(0, 140), "err"); return; }
     download(`casecraft-${S.tid}.json`, JSON.stringify(await resp.json(), null, 2), "application/json");
     toast("已导出", "结构化 JSON");
   }));
-  if (S.report) bar.appendChild(miniBtn("↓ 测试 CSV", () => exportTestCSV((S.report.test_cases || []).map(normCase))));
+  if (S.report) bar.appendChild(miniBtn("↓ 测试 CSV", () => {
+    const list = chooseExportCases((S.report.test_cases || []).map(normCase));
+    if (list) exportTestCSV(list);
+  }));
   card.appendChild(bar);
   feedAppend(card);
 }
@@ -2950,12 +3016,14 @@ async function openSession(tid) {
     S.stopped = false; S.stopping = false; S.stopSeen = false;
     S.history = [];
     S.adoptSel = new Set();
+    S.exportAdoptedOnly = false;
     S.pendingDistill = null;
     S.distillPromptEl = null;
     S.noticeIds = new Set();
     S.lastSeq = Number(snap.last_seq || 0);
     const vals = snap.values || {};
     S.req = vals.requirement || {};
+    S.adoptSel = new Set((vals.adopted_cases || []).filter(Boolean));
     // 先定模式与阶段：产物卡渲染依赖（测试卡的「＋ 添加用例」按阶段显隐）
     S.noCode = reqNoCode(vals.requirement);
     S.stage = snap.stage || "clarify";
@@ -3475,6 +3543,7 @@ function resetFeed() {
   S.msgIds = new Set();
   S.stage = "clarify";
   S.noCode = false;
+  S.exportAdoptedOnly = false;
   setStep(0, false);
 }
 
@@ -3847,6 +3916,7 @@ function boot() {
   // 用例详情模态（行点击打开）
   $("btnCaseDetailClose").onclick = closeCaseDetail;
   $("btnCaseDetailAdopt").onclick = toggleCaseDetailAdopt;
+  $("btnCaseDetailDelete").onclick = deleteCaseFromDetail;
   // TC-CHECKLIST 浏览抽屉 + 详情阅读模态
   $("btnLibrary").onclick = openLibraryDrawer;
   $("btnLibDrawerClose").onclick = closeLibDrawer;

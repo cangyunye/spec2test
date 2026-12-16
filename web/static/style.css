@@ -539,6 +539,8 @@ table.t-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 /* 导出条 */
 .exportbar { display: flex; align-items: center; gap: 8px; padding: 12px 15px; flex-wrap: wrap; }
 .exportbar .t { font-size: 12.5px; color: var(--ink-2); margin-right: auto; }
+.exportbar .ex-only { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--ink-2); cursor: pointer; user-select: none; }
+.exportbar .ex-only input { accent-color: var(--ink); margin: 0; }
 
 /* Mermaid 失败兜底 */
 .mmd-fallback pre {

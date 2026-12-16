@@ -231,15 +231,17 @@ def test_add_adopt_delete_full_flow(client):
     id2 = r2.json()["case"]["case_id"]
     assert int(id2.split("-")[1]) == int(id1.split("-")[1]) + 1
 
-    # 删除第一条（人工可删）；AI 用例不可删；未知 id 404
+    # 测试场景均可删（人工 / AI）；未知 id 404；删除不影响其余编号
     ai_id = next(c["case_id"] for c in r2.json()["report"]["test_cases"]
                  if c["case_id"] not in (id1, id2))
-    assert client.delete(f"/api/sessions/{tid}/cases/{ai_id}").status_code == 400
+    r_ai = client.delete(f"/api/sessions/{tid}/cases/{ai_id}")
+    assert r_ai.status_code == 200, r_ai.text
+    assert ai_id not in [c["case_id"] for c in r_ai.json()["report"]["test_cases"]]
     assert client.delete(f"/api/sessions/{tid}/cases/TC-999").status_code == 404
     rd = client.delete(f"/api/sessions/{tid}/cases/{id1}")
     assert rd.status_code == 200
     ids_after = [c["case_id"] for c in rd.json()["report"]["test_cases"]]
-    assert id1 not in ids_after and id2 in ids_after
+    assert id1 not in ids_after and id2 in ids_after and ai_id not in ids_after
     vals = graph.get_state(config).values or {}
     assert [c["case_id"] for c in vals.get("manual_cases") or []] == [id2]
 
