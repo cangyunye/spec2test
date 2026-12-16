@@ -690,6 +690,8 @@ function renderTestCard(report) {
   if (canAddCase) {
     actions.appendChild(miniBtn("＋ 添加用例", openAddCaseModal,
       "按用例规范补录一条人工用例：表单填写或描述生成，AI 规范化后追加到末尾（编号接续，标记「人工」）"));
+    actions.appendChild(miniBtn("⬆ 导入用例", () => $("caseImportFile").click(),
+      "导入编辑后的 .csv / .json（合并：按编号更新/追加，或选择替换全部）"));
   }
 
   // 测试概述（总-分结构的总文档；方法论来自 doc-based/functional testcase-generator skills）
@@ -1096,6 +1098,30 @@ async function submitAddCase() {
   } finally {
     btn.disabled = false;
     btn.textContent = "✓ 追加用例";
+  }
+}
+
+async function importSessionCases(ev) {
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = "";
+  if (!file || !S.tid) return;
+  const replace = confirm(
+    `导入 ${file.name} 到当前测试场景？\n\n`
+    + "确定 = 替换全部测试场景（文件外的旧用例将被删除）\n"
+    + "取消 = 合并导入（按编号更新已有、新编号追加，保留其他用例）"
+  );
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("replace", replace ? "true" : "false");
+  try {
+    const resp = await api(`/api/sessions/${S.tid}/cases/import`, { method: "POST", body: fd });
+    if (Array.isArray(resp.adopted_cases)) S.adoptSel = new Set(resp.adopted_cases);
+    renderTestCard(resp.report);
+    toast("导入完成",
+      `共 ${resp.imported} 条 · 新增 ${resp.added} · 更新 ${resp.updated}`
+      + (resp.skipped ? ` · 跳过 ${resp.skipped}` : ""));
+  } catch (err) {
+    toast("导入失败", err.message, "err");
   }
 }
 
@@ -3913,6 +3939,7 @@ function boot() {
   $("btnAddCaseCancel").onclick = closeAddCaseModal;
   $("btnAddCaseGen").onclick = genAddCase;
   $("btnAddCaseSubmit").onclick = submitAddCase;
+  $("caseImportFile").onchange = importSessionCases;
   // 用例详情模态（行点击打开）
   $("btnCaseDetailClose").onclick = closeCaseDetail;
   $("btnCaseDetailAdopt").onclick = toggleCaseDetailAdopt;

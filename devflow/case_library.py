@@ -37,18 +37,24 @@ FILE_SUFFIX = ".jsonl"
 
 # 与 auto_run.CSV_HEADERS 导出格式对齐（12 列中文表头）；反向映射用于回灌
 _CSV_HEADER_MAP = {
-    "标识": "case_id",
+    # 中文表头（CaseCraft 导出）
+    "标识": "case_id", "编号": "case_id", "ID": "case_id",
     "层级": "tier",
     "优先级": "priority",
     "类型": "case_type",
     "标题": "title",
-    "所属模块": "target",
+    "所属模块": "target", "模块": "target",
     "前置条件": "precondition",
     "步骤": "steps",
-    "预期结果": "expected",
+    "预期结果": "expected", "预期": "expected",
     "数据要求": "data_requirement",
-    "设计依据": "rationale",
+    "设计依据": "rationale", "依据": "rationale",
     "来源": "origin",
+    # 英文 key（自行拼表 / JSON 风格表头也能回灌）
+    "case_id": "case_id", "tier": "tier", "priority": "priority",
+    "case_type": "case_type", "title": "title", "target": "target",
+    "precondition": "precondition", "steps": "steps", "expected": "expected",
+    "data_requirement": "data_requirement", "rationale": "rationale", "origin": "origin",
 }
 _TIER_FROM_NAME = {"功能": "functional", "性能": "performance", "安全": "security"}
 
@@ -307,9 +313,14 @@ def _cases_from_csv(text: str) -> list[dict[str, Any]]:
 
 
 def _cases_from_json(data: Any) -> list[dict[str, Any]]:
-    """JSON → 用例列表：容忍 test_report 包裹形态 {"test_cases": [...]}。"""
+    """JSON → 用例列表：容忍 test_report 包裹形态与整份会话导出（test_report.test_cases）。"""
     if isinstance(data, dict):
-        data = data.get("test_cases") or []
+        if isinstance(data.get("test_cases"), list):
+            data = data["test_cases"]
+        elif isinstance(data.get("test_report"), dict):
+            data = (data["test_report"] or {}).get("test_cases") or []
+        else:
+            data = []
     if not isinstance(data, list):
         raise ValueError("JSON 需是用例数组，或含 test_cases 数组的对象")
     out: list[dict[str, Any]] = []

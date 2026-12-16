@@ -87,3 +87,61 @@ def test_delete_any_case_and_clears_adopted(tmp_path):
         # 删除后仅采纳导出没有可导出的用例（空列表）
         j = client.get(f"/api/sessions/{tid}/export?format=json&adopted_only=1")
         assert j.json()["test_report"]["test_cases"] == []
+
+
+def test_import_cases_csv_merge_and_json_replace(tmp_path):
+    import json as _json
+
+    with TestClient(app) as client:
+        tid, _state = _setup_done_session(client, tmp_path)
+        graph = build_graph_with_providers()
+        cfg = _config(thread_id=tid)
+
+        # 合并导入 CSV：TC-001 更新（保留采纳） + 新行追加为人工用例
+        csv_text = (
+            "标识,层级,优先级,类型,标题,所属模块,前置条件,步骤,预期结果,数据要求,设计依据,来源\n"
+            'TC-001,功能,P0,正向,已采纳的场景（已修订）,mod,登录,1. do,ok,,功能,AI\n'
+            ',,P1,反向,新增的导入场景,mod,登录,1. new,new-ok,,边界,人工\n'
+        ).encode("utf-8-sig")
+        r = client.post(
+            f"/api/sessions/{tid}/cases/import",
+            files={"file": ("cases.csv", csv_text, "text/csv")},
+            data={"replace": "false"},
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["updated"] == 1 and body["added"] == 1 and body["skipped"] == 0
+        cases = body["report"]["test_cases"]
+        assert [c["case_id"] for c in cases[:2]] == ["TC-001", "TC-002"]
+        assert cases[0]["title"] == "已采纳的场景（已修订）"
+        assert cases[2]["title"] == "新增的导入场景" and cases[2]["origin"] == "manual"
+        assert body["adopted_cases"] == ["TC-001"]
+        vals = graph.get_state(cfg).values
+        assert "TC-001" in (vals.get("adopted_cases") or [])
+        assert any(c.get("title") == "新增的导入场景" for c in (vals.get("manual_cases") or []))
+
+        # 整份会话 JSON 导出可直接回灌：改标题后用 replace 替换全部
+        exported = client.get(f"/api/sessions/{tid}/export?format=json").json()
+        exported["test_report"]["test_cases"] = [
+            {**exported["test_report"]["test_cases"][1], "title": "替换后唯一场景"}
+        ]
+        r2 = client.post(
+            f"/api/sessions/{tid}/cases/import",
+            files={"file": ("export.json", _json.dumps(exported, ensure_ascii=False).encode(),
+                            "application/json")},
+            data={"replace": "true"},
+        )
+        assert r2.status_code == 200, r2.text
+        b2 = r2.json()
+        assert b2["replaced"] is True
+        assert [c["case_id"] for c in b2["report"]["test_cases"]] == ["TC-002"]
+        assert b2["report"]["test_cases"][0]["title"] == "替换后唯一场景"
+        assert b2["adopted_cases"] == []  # 旧采纳 TC-001 已随替换移除
+        assert graph.get_state(cfg).values.get("adopted_cases") == []
+
+        # 不支持的格式 / 空内容
+        bad = client.post(
+            f"/api/sessions/{tid}/cases/import",
+            files={"file": ("x.txt", b"abc", "text/plain")},
+        )
+        assert bad.status_code == 415

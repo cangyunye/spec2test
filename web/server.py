@@ -1664,6 +1664,164 @@ async def delete_manual_case(tid: str, case_id: str) -> dict[str, Any]:
     return {"deleted": case_id, "report": report}
 
 
+_TIER_NAME_TO_VAL = {"功能": "functional", "性能": "performance", "安全": "security"}
+
+
+def _clean_imported_case_fields(imp: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k in _CASE_KEYS:
+        if k in imp and imp[k] not in (None, ""):
+            out[k] = str(imp[k]).strip()
+    if "tier" in out:
+        out["tier"] = _TIER_NAME_TO_VAL.get(out["tier"], out["tier"])
+    if "priority" in out:
+        out["priority"] = out["priority"].upper()
+    return out
+
+
+def _free_case_id(cases: list[dict[str, Any]], preferred: str = "") -> str:
+    used = {str(c.get("case_id") or "") for c in cases if c.get("case_id")}
+    cand = str(preferred or "").strip()
+    if cand and cand not in used:
+        return cand
+    nid = next_case_id(cases)
+    while nid in used:
+        cases = [*cases, {"case_id": nid}]
+        nid = next_case_id(cases)
+    return nid
+
+
+@app.post("/api/sessions/{tid}/cases/import")
+async def import_session_cases(
+    tid: str,
+    file: UploadFile = File(...),
+    replace: bool = Form(False),
+) -> dict[str, Any]:
+    """把编辑后的用例文件导回当前会话（.csv / .json；JSON 容忍用例数组 / test_report / 整份导出）。
+
+    - 合并（默认）：按 case_id 更新已有（保留采纳状态），缺失/新编号追加为人工用例；
+    - replace=True：用文件内容整体替换测试场景；文件外的旧用例被移除，采纳集取交集。
+    必需字段（标题 / 步骤 / 预期）不全的行跳过并计数，不污染现有用例。
+    """
+    from devflow.case_library import _cases_from_csv, _cases_from_json
+
+    if not _thread_exists(tid):
+        raise HTTPException(404, f"会话不存在: {tid}")
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in (".csv", ".json"):
+        raise HTTPException(415, f"不支持的格式 {suffix}（仅 .csv / .json）")
+    raw = await file.read()
+    if len(raw) > 5 * 1024 * 1024:
+        raise HTTPException(413, "文件超过 5MB 上限")
+    try:
+        text = raw.decode("utf-8-sig")
+        parsed = _cases_from_csv(text) if suffix == ".csv" else _cases_from_json(json.loads(text))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
+        raise HTTPException(400, f"解析失败：{e}")
+    parsed = [c for c in (parsed or []) if isinstance(c, dict)]
+    if not parsed:
+        raise HTTPException(400, "未解析到任何测试场景（检查 CSV 表头或 JSON 结构）")
+    lock = _tid_lock(tid)
+    if lock.locked():
+        raise HTTPException(409, "该会话正在推进中，请稍后再操作")
+    async with lock:
+        graph = build_graph_with_providers()
+        vals = _manual_case_guard(graph, tid)
+        report = dict(vals.get("test_report") or {})
+        existing = [dict(c) for c in (report.get("test_cases") or []) if isinstance(c, dict)]
+        old_adopted = vals.get("adopted_cases")
+        adopted_list = [str(x) for x in old_adopted] if isinstance(old_adopted, list) else []
+        existing_by_id = {
+            str(c.get("case_id") or c.get("test_symbol") or ""): c for c in existing
+        }
+        added = updated = skipped = 0
+        if replace:
+            work: list[dict[str, Any]] = []
+            used: set[str] = set()
+            for imp in parsed:
+                fields = _clean_imported_case_fields(imp)
+                cid = str(imp.get("case_id") or "").strip()
+                if cid and cid in existing_by_id and cid not in used:
+                    base = existing_by_id[cid]
+                    changed = any(str(base.get(k) or "") != str(v or "")
+                                  for k, v in fields.items())
+                    case = {**base, **fields, "case_id": cid,
+                            "origin": "manual" if changed else (base.get("origin") or "manual")}
+                    updated += 1
+                else:
+                    case = {"tier": "functional", "priority": "P1", "case_type": "正向",
+                            **fields, "case_id": _free_case_id(work, cid if cid and cid not in used else ""),
+                            "origin": "manual"}
+                    added += 1
+                if not all(str(case.get(k) or "").strip() for k in ("title", "steps", "expected")):
+                    skipped += 1
+                    continue
+                used.add(str(case["case_id"]))
+                work.append(case)
+            if not work and parsed:
+                raise HTTPException(400, "所有导入行都缺少必需字段（标题 / 步骤 / 预期），未改动当前用例")
+            final_cases = work
+            final_ids = {str(c.get("case_id") or "") for c in final_cases}
+            new_adopted = [x for x in adopted_list if x in final_ids]
+        else:
+            work = existing
+            index = {str(c.get("case_id") or c.get("test_symbol") or ""): i
+                     for i, c in enumerate(work)}
+            for imp in parsed:
+                fields = _clean_imported_case_fields(imp)
+                cid = str(imp.get("case_id") or "").strip()
+                if cid and cid in index:
+                    i = index[cid]
+                    base = work[i]
+                    changed = any(str(base.get(k) or "") != str(v or "")
+                                  for k, v in fields.items())
+                    merged = {**base, **fields, "case_id": cid,
+                              "origin": "manual" if changed else base.get("origin")}
+                    if all(str(merged.get(k) or "").strip() for k in ("title", "steps", "expected")):
+                        work[i] = merged
+                        updated += 1
+                    else:
+                        skipped += 1
+                else:
+                    case = {"tier": "functional", "priority": "P1", "case_type": "正向",
+                            **fields, "case_id": _free_case_id(work, cid if cid else ""),
+                            "origin": "manual"}
+                    if all(str(case.get(k) or "").strip() for k in ("title", "steps", "expected")):
+                        index[str(case["case_id"])] = len(work)
+                        work.append(case)
+                        added += 1
+                    else:
+                        skipped += 1
+            final_cases = work
+            new_adopted = adopted_list
+        report["test_cases"] = final_cases
+        final_ids = {str(c.get("case_id") or "") for c in final_cases}
+        # 人工用例镜像：保留仍存在的人工/导入用例（供 AI 重出用例后重新追加）
+        manual: list[dict[str, Any]] = []
+        seen_manual: set[str] = set()
+        for c in final_cases:
+            if c.get("origin") != "manual":
+                continue
+            cid = str(c.get("case_id") or "")
+            if cid and cid not in seen_manual:
+                seen_manual.add(cid)
+                manual.append(dict(c))
+        patch: dict[str, Any] = {"test_report": report, "manual_cases": manual}
+        if isinstance(old_adopted, list):
+            patch["adopted_cases"] = new_adopted
+        await asyncio.to_thread(_apply_case_state, graph, tid, patch)
+    _push_bus_event(tid, {"type": "artifact", "kind": "test_report", "payload": report})
+    return {
+        "imported": len(final_cases),
+        "added": added,
+        "updated": updated,
+        "skipped": skipped,
+        "replaced": bool(replace),
+        "report": report,
+        "adopted_cases": new_adopted if isinstance(old_adopted, list) else list(new_adopted),
+    }
+
+
 # ═══════════════════════════════════════════════════════════════════
 # 服务重启：扫描进行中标记，对停在半途的会话自动续跑
 # ═══════════════════════════════════════════════════════════════════
