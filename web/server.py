@@ -607,9 +607,81 @@ def _session_title(vals: dict[str, Any]) -> str:
     return ""
 
 
+def _gate_from_next(next_nodes: list[str] | tuple[str, ...]) -> str | None:
+    if "requirement_review" in next_nodes:
+        return "requirement_review"
+    if "review" in next_nodes:
+        return "human_review"
+    return None
+
+
+def _session_status(*, running: bool, gate: str | None, stage: str,
+                    next_nodes: list[str] | tuple[str, ...], resumable: bool) -> str:
+    if running:
+        return "running"
+    if gate:
+        return "waiting_gate"
+    if stage == "done" and not next_nodes:
+        return "done"
+    if resumable:
+        return "resumable"
+    return "active"
+
+
+def _checkpoint_iso(checkpoint_id: str) -> str:
+    """checkpoint_id 是时间有序 UUID；解析失败时返回空串（前端只隐藏时间）。"""
+    try:
+        from datetime import datetime, timezone
+        import uuid
+
+        u = uuid.UUID(str(checkpoint_id))
+        if u.version == 6:
+            # UUIDv6：前 48 位 + version 后 12 位拼成 60 位时间戳（3.12 的 .time 对 v6 不可靠）
+            h = u.hex
+            ticks = int(h[:12] + h[13:16], 16)
+        else:
+            ticks = u.time
+        unix_ms = (ticks - 0x01B21DD213814000) // 10000
+        return datetime.fromtimestamp(unix_ms / 1000, tz=timezone.utc).isoformat()
+    except Exception:
+        return ""
+
+
+def _env_name_from_doc(env_id: str, doc: str) -> str:
+    if not env_id:
+        return ""
+    try:
+        from devflow.environments import _parse_frontmatter, normalize_meta
+
+        meta, _ = _parse_frontmatter(doc)
+        return str(normalize_meta(meta, fallback_name=env_id)["name"])
+    except Exception:
+        return env_id
+
+
+def _binding_summary(vals: dict[str, Any]) -> dict[str, Any]:
+    env_id = str(vals.get("environment_id") or "")
+    env_doc = str(vals.get("environment_doc") or "")
+    repos = []
+    for r in vals.get("code_repos") or []:
+        if not isinstance(r, dict):
+            continue
+        repos.append({
+            "repo_id": r.get("repo_id", ""),
+            "name": r.get("name") or r.get("repo_id", ""),
+            "source": r.get("source", ""),
+            "branch": r.get("branch", ""),
+        })
+    return {
+        "environment_id": env_id,
+        "environment_name": _env_name_from_doc(env_id, env_doc) if env_id else "",
+        "code_repos": repos,
+    }
+
+
 @app.get("/api/sessions")
 def list_sessions() -> list[dict[str, Any]]:
-    """会话列表：thread_id + 标题（需求名 → 背景摘要 → 首条用户消息）+ 阶段 + 是否有图。按最近活动排序。"""
+    """会话列表：thread_id + 标题（需求名 → 背景摘要 → 首条用户消息）+ 阶段 + 状态/门禁 + 环境绑定。按最近活动排序。"""
     conn = _get_sqlite_conn()
     try:
         with checkpoint_lock():
@@ -622,14 +694,21 @@ def list_sessions() -> list[dict[str, Any]]:
     rows.sort(key=lambda r: str(r[1] or ""), reverse=True)
     graph = build_graph_with_providers()
     out: list[dict[str, Any]] = []
-    for tid, _ in rows[:50]:
+    for tid, latest_ckpt in rows[:50]:
+        running = _session_running(tid)
         entry: dict[str, Any] = {
             "thread_id": tid, "title": "", "stage": "clarify", "has_graph": False,
-            "running": _session_running(tid), "last_seq": _bus(tid).seq,
+            "running": running, "last_seq": _bus(tid).seq,
+            "status": "running" if running else "active", "gate": None,
+            "updated_at": _checkpoint_iso(latest_ckpt),
+            "environment_id": "", "environment_name": "", "code_repos": [],
         }
         try:
-            vals = graph.get_state(_config(thread_id=tid)).values or {}
-            entry["stage"] = vals.get("current_stage", "clarify")
+            snap = graph.get_state(_config(thread_id=tid))
+            vals = snap.values or {}
+            next_nodes = list(snap.next or [])
+            stage = vals.get("current_stage", "clarify")
+            entry["stage"] = stage
             entry["has_graph"] = bool(vals.get("logic_graph"))
             entry["title"] = _session_title(vals)
             if not entry["title"]:
@@ -639,6 +718,18 @@ def list_sessions() -> list[dict[str, Any]]:
                         content = str(getattr(m, "content", "") or (m.get("content") if isinstance(m, dict) else ""))
                         entry["title"] = content.strip().splitlines()[0][:60] if content.strip() else ""
                         break
+            gate = _gate_from_next(next_nodes)
+            snap_tasks = list(getattr(snap, "tasks", ()) or ())
+            resumable = (
+                bool(snap_tasks) and gate is None
+                and bool(vals.get("messages")) and not running
+            )
+            entry["gate"] = gate
+            entry["status"] = _session_status(
+                running=running, gate=gate, stage=stage,
+                next_nodes=next_nodes, resumable=resumable,
+            )
+            entry.update(_binding_summary(vals))
         except Exception:
             pass
         out.append(entry)
@@ -864,6 +955,40 @@ def _filtered_export_vals(
         if str(c.get("case_id") or c.get("test_symbol") or "") in wanted
     ]
     return {**vals, "test_report": report}, True, selected
+
+
+@app.get("/api/sessions/{tid}/docs")
+def session_docs(tid: str) -> dict[str, Any]:
+    """任务详情交付文档预览：强制同步一次（显式查看，仍保留人改过的文档），返回四份正文。"""
+    if not _thread_exists(tid):
+        raise HTTPException(404, f"会话不存在: {tid}")
+    graph = build_graph_with_providers()
+    vals = graph.get_state(_config(thread_id=tid)).values or {}
+    try:
+        sync_artifacts(tid, vals, force=True)
+    except Exception:  # noqa: BLE001
+        logger.warning("同步交付文档失败 tid=%s", tid, exc_info=True)
+    docs_dir = artifacts_dir_for(tid, vals)
+    docs: list[dict[str, Any]] = []
+    for key, label, filename in _DOC_PREVIEW_META:
+        path = docs_dir / filename
+        exists = path.is_file()
+        docs.append({
+            "key": key,
+            "label": label,
+            "filename": filename,
+            "exists": exists,
+            "content": path.read_text(encoding="utf-8", errors="replace") if exists else "",
+        })
+    return {"thread_id": tid, "dir": str(docs_dir), "docs": docs}
+
+
+_DOC_PREVIEW_META = (
+    ("summary", "老板摘要", "SUMMARY.md"),
+    ("spec", "设计方案", "SPEC.md"),
+    ("cases", "测试用例", "CASES.md"),
+    ("tasks", "任务清单", "TASKS.md"),
+)
 
 
 @app.get("/api/sessions/{tid}/export")

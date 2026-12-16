@@ -392,6 +392,15 @@ def test_export_doc_endpoints_and_bundle_zip(tmp_path):
             assert name in resp.text
             assert "attachment" in resp.headers.get("content-disposition", "")
 
+        # 交付文档预览端点：返回四份正文（显式查看时生成，仍保留人改过的文档）
+        dresp = client.get(f"/api/sessions/{tid}/docs")
+        assert dresp.status_code == 200, dresp.text
+        body = dresp.json()
+        assert [d["key"] for d in body["docs"]] == ["summary", "spec", "cases", "tasks"]
+        assert all(d["exists"] and d["content"] for d in body["docs"])
+        assert "交付摘要" in body["docs"][0]["content"]
+        assert client.get("/api/sessions/no-such-thread/docs").status_code == 404
+
         # 文档包 zip 含四份文档 + 可选图示目录
         (state["artifact_dir"] and Path(state["artifact_dir"]) / "diagrams").mkdir(parents=True, exist_ok=True)
         (Path(state["artifact_dir"]) / "diagrams" / "design.html").write_text("<svg/>", encoding="utf-8")

@@ -119,13 +119,12 @@ def checkpoint_lock():
 
 
 def checkpoint_delete_thread(thread_id: str) -> None:
-    """删除会话的 checkpoint 与 writes（与图读写共用同一把锁）。"""
+    """删除会话的 checkpoint 与 writes（saver.delete_thread 内部已加锁，不能再套一层）。"""
     saver = _get_checkpointer()
-    with saver.lock:
-        try:
-            saver.delete_thread(thread_id)
-        except Exception:
-            pass  # 表不存在 / 旧库兼容
+    try:
+        saver.delete_thread(thread_id)
+    except Exception:
+        pass  # 表不存在 / 旧库兼容
 
 
 # ═══════════════════════════════════════════════════════════════════

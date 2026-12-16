@@ -1,13 +1,13 @@
 <!DOCTYPE html>
-<html lang="zh" data-theme="dark">
+<html lang="zh" data-theme="light">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CaseCraft · 需求到测试全链路</title>
 <script>
-  // 主题预涂装：避免刷新闪色
+  // 主题预涂装：避免刷新闪色（默认浅色卡片风格，暗色主题仍可切换）
   (function () {
-    var t = localStorage.getItem("df-theme") || "dark";
+    var t = localStorage.getItem("df-theme") || "light";
     document.documentElement.dataset.theme = t;
   })();
 </script>
@@ -44,24 +44,121 @@
 
   <div class="shell">
 
-    <!-- ── 左栏：会话历史 ─────────────────────────── -->
+    <!-- ── 左栏：一级导航 ───────────────────────────── -->
     <aside id="sidebar" class="sidebar">
-      <section class="panel grow">
-        <div class="panel-title">
-          历史会话 <span id="sessCount" class="count"></span>
-          <span class="spacer"></span>
-          <button id="btnNewChat" class="chip-btn" title="开始一个新的会话">＋ 新会话</button>
-        </div>
-        <ul id="sessions" class="sessions"><li class="sess-empty">加载中…</li></ul>
-      </section>
+      <nav class="side-nav" aria-label="主导航">
+        <button id="navWorkbench" class="side-nav-item active" type="button">
+          <span class="side-nav-ico">▦</span><span>工作台</span>
+          <span id="gateCount" class="nav-badge hidden"></span>
+        </button>
+        <button id="navTasks" class="side-nav-item" type="button">
+          <span class="side-nav-ico">☰</span><span>任务</span>
+          <span id="taskCount" class="nav-count hidden"></span>
+        </button>
+        <button id="navAssets" class="side-nav-item" type="button">
+          <span class="side-nav-ico">⛁</span><span>测试资产</span>
+        </button>
+        <button id="navEnv" class="side-nav-item" type="button">
+          <span class="side-nav-ico">🌐</span><span>环境与代码源</span>
+        </button>
+      </nav>
     </aside>
     <div id="scrim" class="scrim" hidden></div>
 
-    <!-- ── 主区：动态流 + 输入 ───────────────────── -->
+    <!-- ── 主区：工作台 / 任务 / 资产 / 环境 / 任务详情 ── -->
     <main class="main">
+      <section id="workbenchView" class="workbench-view">
+        <div class="wb-head">
+          <div>
+            <h2>工作台</h2>
+            <p id="wbSub">待处理门禁与进行中任务</p>
+          </div>
+          <button id="wbAllTasks" class="chip-btn" type="button">全部任务 →</button>
+          <button id="wbNewTask" class="btn primary" type="button">＋ 新建任务</button>
+        </div>
+        <div id="wbBody" class="wb-body"></div>
+      </section>
+
+      <section id="tasksView" class="workbench-view hidden">
+        <div class="wb-head">
+          <div>
+            <h2>任务</h2>
+            <p id="tasksSub">全部任务</p>
+          </div>
+          <button id="tasksNewTask" class="btn primary" type="button">＋ 新建任务</button>
+        </div>
+        <div class="wb-body">
+          <div class="task-tools">
+            <input id="taskSearch" class="task-search" placeholder="检索任务标题 / 环境 / 仓库…" spellcheck="false">
+            <div id="taskFilters" class="task-filters"></div>
+          </div>
+          <div id="tasksBody" class="wb-list"></div>
+        </div>
+      </section>
+
+      <section id="assetsView" class="workbench-view hidden">
+        <div class="wb-head">
+          <div>
+            <h2>测试资产</h2>
+            <p>清单库与跨会话用例库</p>
+          </div>
+        </div>
+        <div class="asset-surface">
+          <div class="lib-drawer-tools asset-tools">
+            <div class="lib-tabs">
+              <button id="assetTabChecklist" class="lib-tab active" type="button">清单库</button>
+              <button id="assetTabCases" class="lib-tab" type="button">用例库</button>
+              <span class="spacer"></span>
+              <span id="assetCasesActions" class="hidden">
+                <button id="assetBtnCaseExtract" class="mini-btn" type="button" title="粘贴/上传自己写的用例，AI 一次性整理成结构化表格，勾选后登记入库或归纳清单">✎ 文本提取</button>
+                <button id="assetBtnCaseImport" class="mini-btn" type="button" title="导入 .csv（CaseCraft 导出格式）/ .json 用例文件入库">⬆ 导入</button>
+                <button id="assetBtnCaseDistill" class="mini-btn" type="button" title="把勾选用例 AI 归纳为清单条目入库（不经需求澄清流程）">✦ 沉淀所选</button>
+              </span>
+            </div>
+            <div id="assetRootBar" class="lib-drawer-rootbar">
+              <select id="assetMode" class="dl-select" title="项目根 = 读 <root>/.checklist；库根 = 直接指定清单目录">
+                <option value="project_root">项目根</option>
+                <option value="library_root">库根</option>
+              </select>
+              <input id="assetRootInput" class="dl-input mono" list="libDrawerRootList"
+                     placeholder="留空 = 全局默认" spellcheck="false">
+            </div>
+            <input id="assetSearch" class="lib-search" placeholder="检索业务 / 检查点…" spellcheck="false">
+          </div>
+          <div id="assetBody" class="lib-drawer-body asset-body"></div>
+          <footer class="lib-drawer-foot">
+            <span id="assetRoot" class="lib-drawer-root mono"></span>
+          </footer>
+        </div>
+      </section>
+
+      <section id="envView" class="workbench-view hidden">
+        <div class="wb-head">
+          <div>
+            <h2>环境与代码源</h2>
+            <p>全局部署环境文档与独立代码仓库配置</p>
+          </div>
+        </div>
+        <div class="asset-surface">
+          <div id="envBody" class="lib-drawer-body asset-body"></div>
+          <footer class="lib-drawer-foot">
+            <span id="envRoot" class="lib-drawer-root mono"></span>
+          </footer>
+        </div>
+      </section>
+
+      <div id="taskHeader" class="task-header hidden">
+        <div class="th-main">
+          <div id="taskTitle" class="th-title"></div>
+          <div id="taskMeta" class="th-meta"></div>
+        </div>
+        <button id="btnTaskDocs" class="chip-btn" type="button" title="预览 SUMMARY / SPEC / CASES / TASKS 人读交付文档">✎ 交付文档</button>
+        <button id="taskGateBtn" class="chip-btn hidden" type="button">去处理门禁</button>
+      </div>
+
       <div id="feed" class="feed"></div>
 
-      <footer class="composer">
+      <footer class="composer" id="composer">
         <div id="cfgChips" class="cfg-chips hidden"></div>
         <div class="composer-meta">
           <span id="composerHint">输入需求，回车开始</span>
@@ -361,6 +458,22 @@
   <footer class="lib-drawer-foot">
     <span id="libDrawerRoot" class="lib-drawer-root mono"></span>
   </footer>
+</aside>
+
+<!-- ── 交付文档预览抽屉（任务详情内查看 SUMMARY/SPEC/CASES/TASKS）── -->
+<div id="docScrim" class="lib-scrim hidden"></div>
+<aside id="docDrawer" class="lib-drawer doc-drawer hidden" role="dialog" aria-label="交付文档预览">
+  <header class="lib-drawer-head">
+    <b>✎ 交付文档</b>
+    <span class="lib-drawer-sub">SUMMARY / SPEC / CASES / TASKS</span>
+    <span class="spacer"></span>
+    <button id="btnDocDownload" class="mini-btn" type="button" title="下载当前文档（Markdown）">↓ 下载</button>
+    <button id="btnDocDrawerClose" class="icon-btn" title="关闭（Esc）">×</button>
+  </header>
+  <div class="lib-drawer-tools">
+    <div id="docTabs" class="lib-tabs"></div>
+  </div>
+  <div id="docBody" class="lib-drawer-body doc-body"></div>
 </aside>
 
 <!-- ── 人工补录用例模态（评审期追加，AI 规范化后入库） ── -->

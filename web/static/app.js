@@ -7,11 +7,17 @@
 const $ = (id) => document.getElementById(id);
 
 const S = {
+  view: "workbench", // workbench | tasks | assets | env | task
+  sessions: [],      // /api/sessions 最近快照（工作台 / 任务页共用）
+  taskFilter: "all",
+  taskQuery: "",
+  docTab: "summary", // 当前交付文档页签
+  docPayload: null,  // /api/sessions/{tid}/docs 响应
   tid: null, running: false, gate: null, gatePayload: null,
   stage: "clarify", startedAt: 0, lastNodeAt: 0, timer: null,
   graph: null, report: null, health: null, noCode: false, testCardEl: null,
   scripts: null,     // 按测试环境生成的自动化脚本元数据（artifact.test_scripts）
-  autoScroll: true, live: new Map(), theme: document.documentElement.dataset.theme || "dark",
+  autoScroll: true, live: new Map(), theme: document.documentElement.dataset.theme || "light",
   mermaidReady: false,
   lastSeq: 0,        // 事件游标：断线重连/换会话回来按此补齐丢失进度
   req: {},           // 当前会话 requirement（含 project_root，TC-CHECKLIST 浏览用）
@@ -66,20 +72,90 @@ function mdBlock(md) {
   const isHead = (l) => /^\s{0,3}#{1,6}\s+/.test(l);
   const isUl = (l) => /^\s*[-*+]\s+/.test(l);
   const isOl = (l) => /^\s*\d+[.)]\s+/.test(l);
+  const isHr = (l) => /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(l);
+  const isFence = (l) => /^\s*```/.test(l);
+  const isQuote = (l) => /^\s{0,3}>\s?/.test(l);
+  const isTableSep = (l) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(l) && l.includes("|");
+  const isTableStart = (idx) => idx + 1 < lines.length && lines[idx].includes("|") && isTableSep(lines[idx + 1]);
+  const splitRow = (l) => {
+    let s = String(l).trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|")) s = s.slice(0, -1);
+    return s.split("|").map((x) => x.trim());
+  };
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    if (!line.trim()) { i += 1; continue; }
     let m;
+    if ((m = line.match(/^\s*```(\w*)\s*$/))) {
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) { codeLines.push(lines[i]); i += 1; }
+      i += 1;
+      const pre = h("pre", "md-pre");
+      pre.appendChild(h("code", null, codeLines.join("\n")));
+      frag.appendChild(pre); continue;
+    }
+    if (isHr(line)) { frag.appendChild(h("hr", "md-hr")); i += 1; continue; }
+    if (!line.trim()) { i += 1; continue; }
     if ((m = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/))) {
       const el = h("h4", "md-h");
       el.innerHTML = mdInline(m[2].replace(/\s+#+\s*$/, ""));
       frag.appendChild(el); i += 1; continue;
     }
+    if (isTableStart(i)) {
+      const headers = splitRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(splitRow(lines[i])); i += 1;
+      }
+      const wrap = h("div", "md-table-wrap");
+      const table = h("table", "md-table");
+      const thead = document.createElement("thead");
+      const trh = document.createElement("tr");
+      headers.forEach((c) => {
+        const th = document.createElement("th");
+        th.innerHTML = mdInline(c);
+        trh.appendChild(th);
+      });
+      thead.appendChild(trh); table.appendChild(thead);
+      if (rows.length) {
+        const tbody = document.createElement("tbody");
+        rows.forEach((r) => {
+          const tr = document.createElement("tr");
+          headers.forEach((_, idx) => {
+            const td = document.createElement("td");
+            td.innerHTML = mdInline(r[idx] || "");
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+      }
+      wrap.appendChild(table); frag.appendChild(wrap); continue;
+    }
+    if (isQuote(line)) {
+      const buf = [];
+      while (i < lines.length && isQuote(lines[i])) {
+        buf.push(lines[i].replace(/^\s{0,3}>\s?/, "")); i += 1;
+      }
+      const bq = h("blockquote", "md-quote");
+      bq.innerHTML = buf.map(mdInline).join("<br>");
+      frag.appendChild(bq); continue;
+    }
     if (isUl(line)) {
       const ul = h("ul", "md-list");
       while (i < lines.length && (m = lines[i].match(/^\s*[-*+]\s+(.*)$/))) {
-        const li = h("li"); li.innerHTML = mdInline(m[1]); ul.appendChild(li); i += 1;
+        const li = document.createElement("li");
+        const chk = m[1].match(/^\[([ xX])\]\s+(.*)$/);
+        if (chk) {
+          li.classList.add("md-check");
+          li.innerHTML = (chk[1].toLowerCase() === "x" ? "☑ " : "☐ ") + mdInline(chk[2]);
+        } else {
+          li.innerHTML = mdInline(m[1]);
+        }
+        ul.appendChild(li); i += 1;
       }
       frag.appendChild(ul); continue;
     }
@@ -92,7 +168,8 @@ function mdBlock(md) {
     }
     const p = h("div", "md-p");
     const buf = [];
-    while (i < lines.length && lines[i].trim() && !isHead(lines[i]) && !isUl(lines[i]) && !isOl(lines[i])) {
+    while (i < lines.length && lines[i].trim() && !isHead(lines[i]) && !isUl(lines[i]) && !isOl(lines[i])
+           && !isFence(lines[i]) && !isQuote(lines[i]) && !isHr(lines[i]) && !isTableStart(i)) {
       buf.push(lines[i]); i += 1;
     }
     p.innerHTML = buf.map(mdInline).join("<br>");
@@ -1549,7 +1626,8 @@ function attachEvents() {
 
 function setRunning(on) {
   S.running = on;
-  $("flowbar").hidden = !on;
+  $("flowbar").hidden = !on || S.view === "workbench";
+  if (S.view === "task") renderTaskHeader();
   if (on) {
     S.startedAt = Date.now(); S.lastNodeAt = Date.now();
     clearInterval(S.timer);
@@ -1685,6 +1763,8 @@ function onStreamEnd(e) {
   } else {
     updateComposer();
   }
+  // 交付文档抽屉打开时，阶段收尾后刷新当前文档（人改过的磁盘内容仍优先）
+  if (!$("docDrawer").classList.contains("hidden")) loadDocs(S.docTab);
   // 终审通过后服务端主动询问沉淀（采纳提交与门禁通过两条路径都汇到这里）
   if (S.pendingDistill !== null) {
     const adopted = S.pendingDistill;
@@ -1781,6 +1861,7 @@ function openGate(gate, payload) {
   if (gate === "human_review") refreshTestCard();
   refreshAdoptUI();
   updateComposer();
+  if (S.view === "task") renderTaskHeader();
 }
 
 /* 需求确认卡（制图前门禁）：逐字段可编辑，AI 推断字段高亮；只回传被改动的字段 */
@@ -1850,7 +1931,28 @@ function rrControl(f) {
    数据源为非会话接口 /api/library，每次打开重取（沉淀/入库后即是新内容）；
    库根可切换——项目根模式读 <root>/.checklist，库根模式直接指定，都不填 = 全局默认。
    不要求会话存在；会话的 project_root 只作首次预填，不覆盖用户显式输入的库根。 */
+/* 资产 / 环境页与右侧抽屉共用同一套数据与渲染逻辑：按当前视图决定落点容器 */
+function libBodyEl() {
+  if (S.view === "assets") return $("assetBody");
+  if (S.view === "env") return $("envBody");
+  return $("libDrawerBody");
+}
+function libRootTextEl() {
+  if (S.view === "assets") return $("assetRoot");
+  if (S.view === "env") return $("envRoot");
+  return $("libDrawerRoot");
+}
+function libModeEl() {
+  return S.view === "assets" ? $("assetMode") : $("libDrawerMode");
+}
+function libRootInputEl() {
+  return S.view === "assets" ? $("assetRootInput") : $("libDrawerRootInput");
+}
+
 function showLibDrawer() {
+  closeDocDrawer();
+  if (S.view !== "assets") $("assetBody").innerHTML = "";
+  if (S.view !== "env") $("envBody").innerHTML = "";
   $("libScrim").classList.remove("hidden");
   $("libDrawer").classList.remove("hidden");
   S.lib.search = "";
@@ -1861,6 +1963,37 @@ function showLibDrawer() {
   return body;
 }
 
+async function openAssetsPage(tab = "checklist") {
+  const wanted = typeof tab === "string" ? tab : "checklist";
+  leaveTaskSurface();
+  $("libDrawerBody").innerHTML = "";
+  $("envBody").innerHTML = "";
+  setView("assets");
+  S.lib.search = "";
+  $("assetSearch").value = "";
+  setLibTab(wanted);
+  const modeEl = libModeEl();
+  const rootInput = libRootInputEl();
+  if (!rootInput.value.trim()) {
+    const sessionRoot = String((S.req || {}).project_root || "").trim();
+    modeEl.value = sessionRoot ? "project_root"
+      : (localStorage.getItem("df-lib-mode") || "project_root");
+    rootInput.value = sessionRoot || (localStorage.getItem("df-lib-root") || "");
+  }
+  loadLibDrawerRoots();
+  if (S.lib.tab === "cases") await loadCaseLibrary();
+  else await loadLibraryDrawer();
+}
+
+async function openEnvPage() {
+  leaveTaskSurface();
+  $("libDrawerBody").innerHTML = "";
+  $("assetBody").innerHTML = "";
+  setView("env");
+  setLibTab("environment");
+  await loadEnvManager();
+}
+
 async function openLibraryDrawer(tab) {
   // onclick 直绑时首个参数是点击事件，只认字符串页签名
   const wanted = typeof tab === "string" ? tab : "checklist";
@@ -1868,11 +2001,11 @@ async function openLibraryDrawer(tab) {
   showLibDrawer();
   if (wanted !== "environment") {
     // 首次（输入为空时）预填库根：会话 project_root > 上次使用 > 留空（全局默认）
-    if (!$("libDrawerRootInput").value.trim()) {
+    if (!libRootInputEl().value.trim()) {
       const sessionRoot = String((S.req || {}).project_root || "").trim();
-      $("libDrawerMode").value = sessionRoot ? "project_root"
+      libModeEl().value = sessionRoot ? "project_root"
         : (localStorage.getItem("df-lib-mode") || "project_root");
-      $("libDrawerRootInput").value = sessionRoot || (localStorage.getItem("df-lib-root") || "");
+      libRootInputEl().value = sessionRoot || (localStorage.getItem("df-lib-root") || "");
     }
     loadLibDrawerRoots();
   }
@@ -1887,18 +2020,37 @@ async function openEnvManager() {
   await loadEnvManager();
 }
 
-/* 页签切换：清单库（TC-CHECKLIST）↔ 用例库 ↔ 环境/代码源（全局环境文档 + 代码仓库） */
+async function onLibraryChip() {
+  if (S.view === "task") return openLibraryDrawer("checklist");
+  return openAssetsPage("checklist");
+}
+
+async function onEnvChip() {
+  if (S.view === "task") return openEnvManager();
+  return openEnvPage();
+}
+
+/* 页签切换：清单库（TC-CHECKLIST）↔ 用例库 ↔ 环境/代码源（抽屉与资产页共用） */
 function setLibTab(tab) {
   S.lib.tab = tab === "cases" ? "cases" : tab === "environment" ? "environment" : "checklist";
   $("libTabChecklist").classList.toggle("active", S.lib.tab === "checklist");
   $("libTabCases").classList.toggle("active", S.lib.tab === "cases");
   if ($("libTabEnv")) $("libTabEnv").classList.toggle("active", S.lib.tab === "environment");
-  $("libCasesActions").classList.toggle("hidden", S.lib.tab !== "cases");
-  $("libRootBar").classList.toggle("hidden", S.lib.tab !== "checklist");
-  $("libDrawerSearch").classList.toggle("hidden", S.lib.tab !== "checklist" && S.lib.tab !== "cases");
-  $("libDrawerSearch").placeholder = S.lib.tab === "cases"
-    ? "检索用例标题 / 编号 / 模块…"
-    : "检索业务 / 检查点…";
+  if ($("assetTabChecklist")) $("assetTabChecklist").classList.toggle("active", S.lib.tab === "checklist");
+  if ($("assetTabCases")) $("assetTabCases").classList.toggle("active", S.lib.tab === "cases");
+  const casesHidden = S.lib.tab !== "cases";
+  const rootHidden = S.lib.tab !== "checklist";
+  const searchHidden = S.lib.tab !== "checklist" && S.lib.tab !== "cases";
+  [["libCasesActions", casesHidden], ["assetCasesActions", casesHidden]]
+    .forEach(([id, hidden]) => { const el = $(id); if (el) el.classList.toggle("hidden", hidden); });
+  [["libRootBar", rootHidden], ["assetRootBar", rootHidden]]
+    .forEach(([id, hidden]) => { const el = $(id); if (el) el.classList.toggle("hidden", hidden); });
+  ["libDrawerSearch", "assetSearch"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.classList.toggle("hidden", searchHidden);
+    el.placeholder = S.lib.tab === "cases" ? "检索用例标题 / 编号 / 模块…" : "检索业务 / 检查点…";
+  });
   const hb = document.querySelector(".lib-drawer-head b");
   const hsub = document.querySelector(".lib-drawer-sub");
   if (hb) hb.textContent = S.lib.tab === "environment" ? "🌐 环境与代码源" : "☰ TC-CHECKLIST";
@@ -1908,7 +2060,7 @@ function setLibTab(tab) {
 /* ── 环境/代码源抽屉管理：部署环境 Markdown + 代码仓库（自然语言规范化） ── */
 
 async function loadEnvManager() {
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   body.innerHTML = "";
   body.appendChild(h("div", "cl-empty", "加载中…"));
   try {
@@ -1918,7 +2070,7 @@ async function loadEnvManager() {
     ]);
     ENV_LIB.environments = envRes.environments || [];
     ENV_LIB.repos = repoRes.repos || [];
-    $("libDrawerRoot").textContent = `环境库：${envRes.root || "—"} · 仓库库：${repoRes.root || "—"}`;
+    libRootTextEl().textContent = `环境库：${envRes.root || "—"} · 仓库库：${repoRes.root || "—"}`;
     renderEnvManager();
     loadEnvRepoOptions();
   } catch (err) {
@@ -1928,7 +2080,7 @@ async function loadEnvManager() {
 }
 
 function renderEnvManager() {
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   body.innerHTML = "";
   const wrap = h("div", "envmg");
 
@@ -2144,9 +2296,10 @@ function renderEnvManager() {
 /* 入库提示「查看」直达：按会话库根打开抽屉并定位闪烁到新业务行 */
 async function openLibraryDrawerAt(rel) {
   setLibTab("checklist");
-  showLibDrawer();
-  $("libDrawerMode").value = "project_root";
-  $("libDrawerRootInput").value = String((S.req || {}).project_root || "").trim();
+  if (S.view === "task") showLibDrawer();
+  else if (S.view !== "assets") await openAssetsPage("checklist");
+  libModeEl().value = "project_root";
+  libRootInputEl().value = String((S.req || {}).project_root || "").trim();
   saveLibDrawerRoot();
   loadLibDrawerRoots();
   await loadLibraryDrawer();
@@ -2155,7 +2308,7 @@ async function openLibraryDrawerAt(rel) {
 
 /* 在抽屉列表里定位某个业务行：滚动到中间并短暂高亮 */
 function flashLibRow(rel) {
-  const btn = [...$("libDrawerBody").querySelectorAll(".lib-nav-row")].find((b) => b.dataset.rel === rel);
+  const btn = [...libBodyEl().querySelectorAll(".lib-nav-row")].find((b) => b.dataset.rel === rel);
   if (!btn) return;
   btn.scrollIntoView({ block: "center" });
   btn.classList.add("lib-item-flash");
@@ -2164,10 +2317,10 @@ function flashLibRow(rel) {
 
 /* 库根切换加载：Enter / 切类型触发；用户显式操作才写入记忆（df-lib-*） */
 async function loadLibraryDrawer() {
-  const body = $("libDrawerBody");
-  const mode = $("libDrawerMode").value;
-  const value = $("libDrawerRootInput").value.trim();
-  $("libDrawerRoot").textContent = "";
+  const body = libBodyEl();
+  const mode = libModeEl().value;
+  const value = libRootInputEl().value.trim();
+  libRootTextEl().textContent = "";
   body.innerHTML = "";
   body.appendChild(h("div", "cl-empty", "加载中…"));
   const params = new URLSearchParams();
@@ -2198,14 +2351,18 @@ async function loadLibDrawerRoots() {
     const list = $("libDrawerRootList");
     list.innerHTML = "";
     (data.roots || []).forEach((r) => list.appendChild(h("option", null, r)));
-    if (data.default && !$("libDrawerRootInput").value.trim())
-      $("libDrawerRootInput").placeholder = `留空 = 全局默认（${data.default}）`;
+    if (data.default) {
+      ["libDrawerRootInput", "assetRootInput"].forEach((id) => {
+        const el = $(id);
+        if (el && !el.value.trim()) el.placeholder = `留空 = 全局默认（${data.default}）`;
+      });
+    }
   } catch { /* 便利项，失败不阻塞浏览 */ }
 }
 
 function saveLibDrawerRoot() {
-  localStorage.setItem("df-lib-mode", $("libDrawerMode").value);
-  localStorage.setItem("df-lib-root", $("libDrawerRootInput").value.trim());
+  localStorage.setItem("df-lib-mode", libModeEl().value);
+  localStorage.setItem("df-lib-root", libRootInputEl().value.trim());
 }
 
 function closeLibDrawer() {
@@ -2219,7 +2376,7 @@ function closeLibDrawer() {
    也可导入 CaseCraft 导出的 CSV 或 JSON 用例；勾选任意子集可独立沉淀为清单。 */
 
 async function loadCaseLibrary() {
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   body.innerHTML = "";
   body.appendChild(h("div", "cl-empty", "加载中…"));
   try {
@@ -2241,7 +2398,7 @@ function caseLibMatches(c, q) {
 }
 
 function renderCaseLibList() {
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   body.innerHTML = "";
   const q = String(S.lib.search || "").trim().toLowerCase();
   const threads = S.lib.threads || [];
@@ -2250,7 +2407,7 @@ function renderCaseLibList() {
       `用例库还是空的 · 库根：${S.lib.casesRoot || "—"}。`
       + "采纳即登记：终审勾选采纳 / CLI `approve 1,3-5` 自动入库；也可 ⬆ 导入 CSV/JSON 用例，"
       + "或 ✎ 文本提取——粘贴自己写的用例让 AI 整理成表格后勾选入库。"));
-    $("libDrawerRoot").textContent = `用例库：${S.lib.casesRoot || "—"}`;
+    libRootTextEl().textContent = `用例库：${S.lib.casesRoot || "—"}`;
     return;
   }
   let shown = 0;
@@ -2262,7 +2419,7 @@ function renderCaseLibList() {
     cases.forEach((c) => body.appendChild(caseLibRow(c)));
   });
   if (q && !shown) body.appendChild(h("div", "cl-empty", "没有匹配的用例，换个关键词试试。"));
-  $("libDrawerRoot").textContent = `用例库：${S.lib.casesRoot || "—"} · ${threads.length} 来源 · ${(S.lib.cases || []).length} 条`;
+  libRootTextEl().textContent = `用例库：${S.lib.casesRoot || "—"} · ${threads.length} 来源 · ${(S.lib.cases || []).length} 条`;
 }
 
 function caseLibThreadRow(t, cases) {
@@ -2326,12 +2483,12 @@ async function importCaseFile(ev) {
 /* 勾选用例 → 内联业务表单 → AI 归纳预览 → 确认入库（/api/library/*，无会话依赖）。
    与会话内沉淀弹窗同规范：业务目录已有清单自动 merge，预览确认后才落盘。 */
 async function distillSelectedFromLibrary() {
-  const boxes = [...$("libDrawerBody").querySelectorAll("input[type=checkbox]:checked")];
+  const boxes = [...libBodyEl().querySelectorAll("input[type=checkbox]:checked")];
   const selections = boxes.map((b) => ({ thread_id: b.dataset.thread, case_id: b.dataset.caseId }));
   if (!selections.length) { toast("先勾选用例", "在用例库列表勾选要沉淀的用例", "err"); return; }
   const prev = { selections, tree: [], formEl: null, prevEl: null, preview: null };
   try { prev.tree = (await api("/api/library")).tree || []; } catch { /* 库树失败不阻塞新建业务 */ }
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   body.innerHTML = "";
   const formEl = h("div", "dl-form");
   formEl.appendChild(bizSectionEl(prev.tree, S.lib.casesRoot || "").bizSec);
@@ -2399,7 +2556,7 @@ async function commitLibDistill(prev) {
 
 function openCaseExtract() {
   S.lib.extract = null;
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   body.innerHTML = "";
   const wrap = h("div", "case-extract-form");
   wrap.appendChild(h("h4", null, "从文本提取用例模板"));
@@ -2426,7 +2583,7 @@ async function extractFromFile(ev) {
   if (!file) return;
   const fd = new FormData();
   fd.append("file", file);
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   const hint = body.querySelector(".case-extract-form .dl-root");
   if (hint) hint.textContent = `解析中：${file.name}…`;
   try {
@@ -2444,7 +2601,7 @@ async function runCaseExtract(text) {
     toast("先粘贴用例内容", "把用例原文贴进上方文本框，或点「上传文件」", "err");
     return;
   }
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   const hint = body.querySelector(".case-extract-form .dl-root");
   if (hint) hint.textContent = "解析中（一次性整段解析，长文本可能要等一会儿）…";
   try {
@@ -2463,7 +2620,7 @@ async function runCaseExtract(text) {
 function renderCaseExtractTable() {
   const ex = S.lib.extract;
   if (!ex || !(ex.cases || []).length) { renderCaseLibList(); return; }
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   body.innerHTML = "";
   const head = h("div", "case-extract-head");
   const all = h("label", "case-extract-all");
@@ -2515,7 +2672,7 @@ function caseExtractRow(c, i) {
 }
 
 function checkedExtractedCases() {
-  const boxes = [...$("libDrawerBody").querySelectorAll(".case-row input[type=checkbox]:checked")];
+  const boxes = [...libBodyEl().querySelectorAll(".case-row input[type=checkbox]:checked")];
   const cases = boxes.map((b) => S.lib.extract.cases[Number(b.dataset.idx)]).filter(Boolean);
   if (!cases.length) toast("先勾选用例", "在解析表格里勾选要处理的用例", "err");
   return cases;
@@ -2540,7 +2697,7 @@ async function distillExtractedCases() {
   if (!cases.length) return;
   const prev = { selections: [], cases, tree: [], formEl: null, prevEl: null, preview: null };
   try { prev.tree = (await api("/api/library")).tree || []; } catch { /* 库树失败不阻塞新建业务 */ }
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   body.innerHTML = "";
   const formEl = h("div", "dl-form");
   formEl.appendChild(bizSectionEl(prev.tree, S.lib.casesRoot || "").bizSec);
@@ -2566,7 +2723,7 @@ function libNodeMatches(node, q) {
 }
 
 function renderLibDrawer() {
-  const body = $("libDrawerBody");
+  const body = libBodyEl();
   body.innerHTML = "";
   const q = String(S.lib.search || "").trim().toLowerCase();
   if (!S.lib.tree.length) {
@@ -2585,7 +2742,7 @@ function renderLibDrawer() {
   }
   const total = S.lib.tree.reduce((a, n) =>
     a + (n.item_count || 0) + (n.children || []).reduce((b, c) => b + (c.item_count || 0), 0), 0);
-  $("libDrawerRoot").textContent = `库根：${S.lib.root || "—"}`
+  libRootTextEl().textContent = `库根：${S.lib.root || "—"}`
     + (S.lib.tree.length ? ` · ${S.lib.tree.length} 业务 · ${total} 条` : "");
 }
 
@@ -3242,42 +3399,347 @@ async function commitManual() {
 async function refreshSessions() {
   try {
     const data = await api("/api/sessions");
-    const ul = $("sessions");
-    ul.innerHTML = "";
-    $("sessCount").textContent = data.length ? String(data.length) : "";
-    if (!data.length) {
-      ul.appendChild(h("li", "sess-empty", "暂无会话"));
-      return;
-    }
-    data.forEach((s) => {
-      const li = h("li", "sess" + (s.thread_id === S.tid ? " active" : "") + (s.running ? " running" : ""));
-      li.appendChild(h("div", "sess-title", s.title || "（未命名需求）"));
-      const meta = h("div", "sess-meta");
-      meta.appendChild(h("span", "sess-stage" + (s.thread_id === S.tid ? " on" : ""), stageName(s.stage) || s.stage));
-      if (s.has_graph) meta.appendChild(h("span", "sess-graph", "◆ 已有逻辑图"));
-      if (s.running) meta.appendChild(h("span", "sess-run", "● 运行中"));
-      li.appendChild(meta);
-      const del = h("button", "sess-del", "✕");
-      del.title = "删除会话";
-      del.onclick = (e) => {
-        e.stopPropagation();
-        if (!del.classList.contains("confirm")) {
-          del.classList.add("confirm");
-          del.textContent = "确认删除";
-          setTimeout(() => { del.classList.remove("confirm"); del.textContent = "✕"; }, 2600);
-          return;
-        }
-        api(`/api/sessions/${s.thread_id}`, { method: "DELETE" })
-          .then(() => { toast("已删除会话", s.title || s.thread_id); refreshSessions(); })
-          .catch((err) => toast("删除失败", err.message, "err"));
-      };
-      li.appendChild(del);
-      li.onclick = () => openSession(s.thread_id);
-      ul.appendChild(li);
-    });
+    S.sessions = data;
+    const gateCount = data.filter((s) => s.gate).length;
+    const badge = $("gateCount");
+    badge.textContent = String(gateCount);
+    badge.classList.toggle("hidden", !gateCount);
+    const tc = $("taskCount");
+    tc.textContent = data.length ? String(data.length) : "";
+    tc.classList.toggle("hidden", !data.length);
+    if (S.view === "workbench") renderWorkbench();
+    if (S.view === "tasks") renderTaskList();
+    if (S.view === "task") renderTaskHeader();
+  } catch {
+    if (S.view === "workbench") $("wbSub").textContent = "任务列表加载失败";
+    if (S.view === "tasks") $("tasksSub").textContent = "任务列表加载失败";
+  }
+}
+
+const STATUS_TEXT = { running: "运行中", resumable: "可继续", done: "已完成", active: "待输入" };
+function sessStatusText(s) {
+  if (s.status === "waiting_gate") return s.gate === "requirement_review" ? "待确认" : "待验收";
+  return STATUS_TEXT[s.status] || "待输入";
+}
+function sessBindingParts(s) {
+  const parts = [];
+  if (s.environment_name || s.environment_id) parts.push("环境 " + (s.environment_name || s.environment_id));
+  (s.code_repos || []).forEach((r) => {
+    const name = r.name || r.repo_id;
+    if (name) parts.push(name + (r.branch ? "@" + r.branch : ""));
+  });
+  return parts;
+}
+function fmtShortTime(iso) {
+  const d = new Date(iso);
+  if (!iso || Number.isNaN(d.getTime())) return "";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function leaveTaskSurface() {
+  stopEvents();
+  closeDocDrawer();
+  closeLibDrawer();
+  $("gateModal").classList.add("hidden");
+  $("gatePill").classList.add("hidden");
+  S.gate = null;
+  setRunning(false);
+  closeSidebar();
+}
+
+function setView(view) {
+  S.view = view;
+  const isTask = view === "task";
+  const map = {
+    workbench: "workbenchView",
+    tasks: "tasksView",
+    assets: "assetsView",
+    env: "envView",
+  };
+  Object.entries(map).forEach(([v, id]) => $(id).classList.toggle("hidden", view !== v));
+  $("taskHeader").classList.toggle("hidden", !isTask);
+  $("feed").classList.toggle("hidden", !isTask);
+  $("composer").classList.toggle("hidden", !isTask);
+  $("stepper").classList.toggle("hidden", !isTask);
+  $("flowbar").hidden = !isTask || !S.running;
+  const navs = { workbench: "navWorkbench", tasks: "navTasks", assets: "navAssets", env: "navEnv" };
+  Object.entries(navs).forEach(([v, id]) => $(id).classList.toggle("active", view === v));
+  if (isTask) renderTaskHeader();
+}
+
+function showWorkbench() {
+  leaveTaskSurface();
+  setView("workbench");
+  renderWorkbench();
+  refreshSessions();
+}
+
+function showTasksPage() {
+  leaveTaskSurface();
+  setView("tasks");
+  renderTaskList();
+  refreshSessions();
+}
+
+function wbSection(title, hint, count, rows, emptyText, emptyGood) {
+  const sec = h("section", "wb-section");
+  const head = h("div", "wb-sec-head");
+  head.appendChild(h("h3", null, title));
+  head.appendChild(h("span", "count", String(count)));
+  if (hint) head.appendChild(h("span", "wb-sec-hint", hint));
+  sec.appendChild(head);
+  if (!rows.length) {
+    sec.appendChild(h("div", "wb-empty" + (emptyGood ? " good" : ""), emptyText));
+  } else {
+    const list = h("div", "wb-list");
+    rows.forEach((row) => list.appendChild(row));
+    sec.appendChild(list);
+  }
+  return sec;
+}
+
+function deleteSessionFromRow(s, btn) {
+  if (!btn.classList.contains("confirm")) {
+    btn.classList.add("confirm");
+    btn.textContent = "确认删除";
+    setTimeout(() => { btn.classList.remove("confirm"); btn.textContent = "删除"; }, 2600);
+    return;
+  }
+  api(`/api/sessions/${s.thread_id}`, { method: "DELETE" })
+    .then(() => {
+      toast("已删除任务", s.title || s.thread_id);
+      if (S.tid === s.thread_id) {
+        S.tid = null;
+        localStorage.removeItem("df-last-tid");
+      }
+      refreshSessions();
+    })
+    .catch((err) => toast("删除失败", err.message, "err"));
+}
+
+function wbTaskRow(s, opts = {}) {
+  const row = h("div", "wb-row" + (opts.gate ? " gate" : ""));
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
+  row.onclick = () => openSession(s.thread_id);
+  row.onkeydown = (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openSession(s.thread_id); }
+  };
+  const main = h("div", "wb-row-main");
+  main.appendChild(h("div", "wb-row-title", s.title || "（未命名需求）"));
+  const meta = h("div", "wb-row-meta");
+  meta.appendChild(h("span", null, stageName(s.stage) || s.stage || "需求澄清"));
+  sessBindingParts(s).forEach((p) => meta.appendChild(h("span", null, p)));
+  main.appendChild(meta);
+  row.appendChild(main);
+  const side = h("div", "wb-row-side");
+  const status = h("span", "sess-status st-" + (s.status || "active"), sessStatusText(s));
+  side.appendChild(status);
+  const t = fmtShortTime(s.updated_at);
+  if (t) side.appendChild(h("span", "wb-time", t));
+  if (opts.deletable) {
+    const del = h("button", "wb-del", "删除");
+    del.type = "button";
+    del.title = "删除任务";
+    del.onclick = (e) => { e.stopPropagation(); deleteSessionFromRow(s, del); };
+    side.appendChild(del);
+  }
+  row.appendChild(side);
+  return row;
+}
+
+function renderWorkbench() {
+  const box = $("wbBody");
+  if (!box) return;
+  const data = S.sessions || [];
+  const gates = data.filter((s) => s.gate);
+  const active = data.filter((s) => !s.gate && (s.status === "running" || s.status === "resumable"));
+  const recentDone = data.filter((s) => !s.gate && s.status === "done").slice(0, 5);
+  $("wbSub").textContent = `待处理门禁 ${gates.length} · 进行中 / 可继续 ${active.length}`;
+  box.innerHTML = "";
+  box.appendChild(wbSection(
+    "待我处理",
+    "需求确认 / 人工验收",
+    gates.length,
+    gates.map((s) => wbTaskRow(s, { gate: true })),
+    "暂无待处理门禁。任务停在需求确认或人工验收时会出现在这里。",
+    true,
+  ));
+  box.appendChild(wbSection(
+    "进行中 / 可继续",
+    "后台运行中或停留在断点的任务",
+    active.length,
+    active.map((s) => wbTaskRow(s)),
+    "当前没有正在运行或可继续的任务。",
+    true,
+  ));
+  box.appendChild(wbSection(
+    "最近完成",
+    "仅显示最近 5 条 · 全部任务在「任务」页",
+    recentDone.length,
+    recentDone.map((s) => wbTaskRow(s)),
+    "暂无已完成任务。",
+    false,
+  ));
+}
+
+const TASK_FILTERS = [
+  { key: "all", label: "全部" },
+  { key: "waiting_gate", label: "待决策" },
+  { key: "running", label: "运行中" },
+  { key: "resumable", label: "可继续" },
+  { key: "done", label: "已完成" },
+  { key: "active", label: "待输入" },
+];
+
+function renderTaskList() {
+  if (S.view !== "tasks") return;
+  const data = S.sessions || [];
+  $("tasksSub").textContent = `共 ${data.length} 个任务（按最近活动排序）`;
+  const filtersBox = $("taskFilters");
+  filtersBox.innerHTML = "";
+  TASK_FILTERS.forEach((f) => {
+    const count = f.key === "all" ? data.length : data.filter((s) => s.status === f.key).length;
+    const btn = h("button", "tf-btn" + (S.taskFilter === f.key ? " active" : ""), `${f.label} ${count}`);
+    btn.type = "button";
+    btn.onclick = () => { S.taskFilter = f.key; renderTaskList(); };
+    filtersBox.appendChild(btn);
+  });
+  const input = $("taskSearch");
+  if (input.value !== S.taskQuery) input.value = S.taskQuery;
+  const q = S.taskQuery.trim().toLowerCase();
+  const list = data.filter((s) => {
+    if (S.taskFilter !== "all" && s.status !== S.taskFilter) return false;
+    if (!q) return true;
+    const blob = [s.title, s.thread_id, stageName(s.stage), ...sessBindingParts(s)]
+      .join(" ").toLowerCase();
+    return blob.includes(q);
+  });
+  const box = $("tasksBody");
+  box.innerHTML = "";
+  if (!list.length) {
+    box.appendChild(h("div", "wb-empty",
+      data.length ? "没有匹配的任务，换个筛选或关键词试试。" : "暂无任务，点右上角「＋ 新建任务」开始。"));
+    return;
+  }
+  list.forEach((s) => box.appendChild(wbTaskRow(s, { gate: !!s.gate, deletable: true })));
+}
+
+function renderTaskHeader() {
+  if (!S.tid) {
+    $("taskTitle").textContent = "新任务";
+    $("taskMeta").innerHTML = "";
+    $("taskGateBtn").classList.add("hidden");
+    $("btnTaskDocs").classList.add("hidden");
+    return;
+  }
+  $("btnTaskDocs").classList.remove("hidden");
+  const meta = (S.sessions || []).find((s) => s.thread_id === S.tid);
+  $("taskTitle").textContent = (meta && meta.title) || S.tid;
+  const box = $("taskMeta");
+  box.innerHTML = "";
+  const statusText = S.gate
+    ? (S.gate === "requirement_review" ? "待确认" : "待验收")
+    : (S.stopped ? "可继续" : (S.stage === "done" ? "已完成" : (S.running ? "运行中" : "")));
+  if (statusText) box.appendChild(h("span", "sess-status st-" + (S.gate ? "waiting_gate" : (S.running ? "running" : (S.stopped ? "resumable" : "done"))), statusText));
+  box.appendChild(h("span", null, stageName(S.stage) || "需求澄清"));
+  (meta ? sessBindingParts(meta) : []).forEach((p) => box.appendChild(h("span", null, p)));
+  const btn = $("taskGateBtn");
+  btn.classList.toggle("hidden", !S.gate);
+  btn.textContent = S.gate === "human_review" ? "去处理人工验收" : "去处理需求确认";
+}
+
+/* ── 交付文档预览抽屉（任务详情内） ─────────────────── */
+
+const DOC_FALLBACK_TABS = [
+  { key: "summary", label: "老板摘要", filename: "SUMMARY.md" },
+  { key: "spec", label: "设计方案", filename: "SPEC.md" },
+  { key: "cases", label: "测试用例", filename: "CASES.md" },
+  { key: "tasks", label: "任务清单", filename: "TASKS.md" },
+];
+
+function closeDocDrawer() {
+  $("docDrawer").classList.add("hidden");
+  $("docScrim").classList.add("hidden");
+}
+
+function renderDocTabs(active) {
+  const tabs = $("docTabs");
+  tabs.innerHTML = "";
+  const docs = (S.docPayload && S.docPayload.docs) || DOC_FALLBACK_TABS;
+  docs.forEach((d) => {
+    const btn = h("button", "lib-tab" + (d.key === active ? " active" : ""), d.label || d.key);
+    btn.type = "button";
+    if (d.exists === false) btn.appendChild(h("span", "doc-tab-badge", "未生成"));
+    btn.onclick = () => {
+      S.docTab = d.key;
+      renderDocTabs(d.key);
+      renderDocContent(d.key);
+    };
+    tabs.appendChild(btn);
+  });
+}
+
+function renderDocContent(key) {
+  const body = $("docBody");
+  body.innerHTML = "";
+  const docs = (S.docPayload && S.docPayload.docs) || [];
+  const d = docs.find((x) => x.key === key);
+  if (!d || !d.exists) {
+    const name = (d && d.filename) || (DOC_FALLBACK_TABS.find((x) => x.key === key) || {}).filename || "文档";
+    body.appendChild(h("div", "doc-empty",
+      `尚未生成 ${name}。流程推进到对应阶段后会自动同步；也可在导出条下载时生成。`));
+    return;
+  }
+  body.appendChild(mdBlock(d.content));
+}
+
+async function loadDocs(key) {
+  const body = $("docBody");
+  const tid = S.tid;
+  if (!tid) return;
+  body.innerHTML = "";
+  body.appendChild(h("div", "doc-empty", "加载交付文档…"));
+  try {
+    const data = await api(`/api/sessions/${tid}/docs`);
+    if (S.tid !== tid) return;
+    S.docPayload = data;
+    const docs = data.docs || [];
+    const wanted = docs.find((d) => d.key === key) ? key : ((docs.find((d) => d.exists) || docs[0] || {}).key || "summary");
+    S.docTab = wanted;
+    renderDocTabs(wanted);
+    renderDocContent(wanted);
   } catch (err) {
-    $("sessions").innerHTML = "";
-    $("sessions").appendChild(h("li", "sess-empty", "会话列表加载失败"));
+    body.innerHTML = "";
+    body.appendChild(h("div", "doc-empty", "交付文档加载失败：" + err.message));
+  }
+}
+
+async function openDocDrawer(key) {
+  if (!S.tid) return;
+  closeLibDrawer();
+  $("docScrim").classList.remove("hidden");
+  $("docDrawer").classList.remove("hidden");
+  S.docPayload = null;
+  renderDocTabs(key || S.docTab);
+  await loadDocs(key || S.docTab);
+}
+
+async function downloadCurrentDoc() {
+  if (!S.tid) return;
+  const docs = (S.docPayload && S.docPayload.docs) || [];
+  const d = docs.find((x) => x.key === S.docTab) || DOC_FALLBACK_TABS.find((x) => x.key === S.docTab);
+  if (!d) return;
+  const key = d.key;
+  const base = (d.filename || (key.toUpperCase() + ".md")).replace(/\.md$/i, "");
+  try {
+    const resp = await fetch(`/api/sessions/${S.tid}/export?format=${key}`);
+    if (!resp.ok) { toast("导出失败", (await resp.text()).slice(0, 140), "err"); return; }
+    download(`${base}-${S.tid}.md`, await resp.text(), "text/markdown;charset=utf-8");
+    toast("已导出", d.label || base);
+  } catch (err) {
+    toast("导出失败", err.message, "err");
   }
 }
 
@@ -3290,8 +3752,11 @@ async function openSession(tid) {
     // 先清掉上一状态的弹窗：回退/切会话后新状态可能没有挂起门禁，旧弹窗不能残留
     $("gateModal").classList.add("hidden");
     $("gatePill").classList.add("hidden");
+    closeDocDrawer();
+    S.docPayload = null;
     S.tid = tid;
     localStorage.setItem("df-last-tid", tid);
+    setView("task");
     updateCfgBtn();
     S.gate = null; S.graph = null; S.report = null; S.scripts = null;
     S.stopped = false; S.stopping = false; S.stopSeen = false;
@@ -3308,6 +3773,7 @@ async function openSession(tid) {
     // 先定模式与阶段：产物卡渲染依赖（测试卡的「＋ 添加用例」按阶段显隐）
     S.noCode = reqNoCode(vals.requirement);
     S.stage = snap.stage || "clarify";
+    setView("task");
     // 先取回退锚点：气泡下方的「回到此处」要用锚点数据把消息定位到步骤
     await loadHistory();
     // 回放对话
@@ -3621,7 +4087,7 @@ function updateComposer() {
     send.disabled = !input.value.trim();
     input.disabled = false;
   } else if (S.stage === "done") {
-    hint.textContent = "全流程已完成 · 可导出产物，或点左侧「＋ 新会话」开启下一轮";
+    hint.textContent = "全流程已完成 · 可导出产物，或点「＋ 新建任务」开启下一轮";
     send.disabled = true;
     input.disabled = false;
   } else {
@@ -3757,6 +4223,7 @@ async function createAndStart(text) {
 /* ＋ 新会话：回到空态，等待 composer 输入（旧会话若有 run 在跑，服务端继续推进） */
 function newSession() {
   stopEvents();
+  setRunning(false);
   S.tid = null; S.gate = null; S.graph = null; S.report = null; S.scripts = null; S.stage = "clarify";
   S.history = []; S.lastSeq = 0; S.pendingEdit = null;
   S.stopped = false; S.stopping = false; S.stopSeen = false;
@@ -3764,7 +4231,11 @@ function newSession() {
   localStorage.removeItem("df-last-tid");
   $("gateModal").classList.add("hidden");
   $("gatePill").classList.add("hidden");
+  closeDocDrawer();
+  S.docPayload = null;
   resetFeed();
+  S.view = "task";
+  setView("task");
   resetCfgForm();  // 新会话不继承上一单的运行配置（需要示例可点「✦ 示例配置」）
   showEmptyState();
   setStep(0, false);
@@ -4043,7 +4514,7 @@ function renderCfgChips() {
 function toggleCfgPop(force) {
   const pop = $("cfgPop");
   const show = force !== undefined ? force : pop.classList.contains("hidden");
-  if (show && S.tid) { toast("配置仅在新会话创建时生效", "本会话已按创建时配置运行；点「＋ 新会话」可重新配置"); return; }
+  if (show && S.tid) { toast("配置仅在新会话创建时生效", "本会话已按创建时配置运行；点「＋ 新建任务」可重新配置"); return; }
   pop.classList.toggle("hidden", !show);
   if (show) loadEnvRepoOptions();
 }
@@ -4216,13 +4687,31 @@ function boot() {
     }
   });
 
-  // 侧栏（仅历史）+ 新会话
+  // 侧栏一级导航 + 新任务
   $("btnSidebar").onclick = () => {
     $("sidebar").classList.add("open");
     $("scrim").hidden = false;
   };
   $("scrim").onclick = closeSidebar;
-  $("btnNewChat").onclick = newSession;
+  $("navWorkbench").onclick = showWorkbench;
+  $("navTasks").onclick = showTasksPage;
+  $("navAssets").onclick = () => openAssetsPage(S.lib.tab === "cases" ? "cases" : "checklist");
+  $("navEnv").onclick = openEnvPage;
+  $("wbAllTasks").onclick = showTasksPage;
+  $("wbNewTask").onclick = () => { newSession(); closeSidebar(); };
+  $("tasksNewTask").onclick = () => { newSession(); closeSidebar(); };
+  $("taskSearch").addEventListener("input", () => {
+    S.taskQuery = $("taskSearch").value;
+    renderTaskList();
+  });
+  $("taskGateBtn").onclick = () => {
+    if (S.gate) reopenGate();
+    else if (S.tid) openSession(S.tid);
+  };
+  $("btnTaskDocs").onclick = () => openDocDrawer();
+  $("btnDocDrawerClose").onclick = closeDocDrawer;
+  $("docScrim").onclick = closeDocDrawer;
+  $("btnDocDownload").onclick = downloadCurrentDoc;
 
   // 运行配置弹层
   $("btnCfg").onclick = (e) => { e.stopPropagation(); toggleCfgPop(); };
@@ -4294,9 +4783,9 @@ function boot() {
   $("btnCaseDetailClose").onclick = closeCaseDetail;
   $("btnCaseDetailAdopt").onclick = toggleCaseDetailAdopt;
   $("btnCaseDetailDelete").onclick = deleteCaseFromDetail;
-  // TC-CHECKLIST 浏览抽屉 + 详情阅读模态
-  $("btnLibrary").onclick = openLibraryDrawer;
-  $("btnEnvironments").onclick = openEnvManager;
+  // TC-CHECKLIST / 环境：任务详情内开抽屉；其余页面走一级页面
+  $("btnLibrary").onclick = onLibraryChip;
+  $("btnEnvironments").onclick = onEnvChip;
   $("btnLibDrawerClose").onclick = closeLibDrawer;
   $("libTabEnv").onclick = async () => { setLibTab("environment"); showLibDrawer(); await loadEnvManager(); };
   $("libScrim").onclick = closeLibDrawer;
@@ -4305,7 +4794,7 @@ function boot() {
     if (S.lib.tab === "cases") renderCaseLibList();
     else if (S.lib.tab === "checklist") renderLibDrawer();
   });
-  // 用例库页签：切换 / 导入 / 文本提取 / 勾选沉淀
+  // 用例库页签：切换 / 导入 / 文本提取 / 勾选沉淀（抽屉 + 资产页共用同一批函数）
   $("libTabChecklist").onclick = async () => { setLibTab("checklist"); await loadLibraryDrawer(); };
   $("libTabCases").onclick = async () => { setLibTab("cases"); await loadCaseLibrary(); };
   $("btnLibCaseImport").onclick = () => $("libCaseImportFile").click();
@@ -4317,6 +4806,21 @@ function boot() {
     if (e.key === "Enter") { saveLibDrawerRoot(); loadLibraryDrawer(); }
   });
   $("libDrawerMode").onchange = () => { saveLibDrawerRoot(); loadLibraryDrawer(); };
+  // 测试资产页（一级页面）
+  $("assetTabChecklist").onclick = async () => { setLibTab("checklist"); await loadLibraryDrawer(); };
+  $("assetTabCases").onclick = async () => { setLibTab("cases"); await loadCaseLibrary(); };
+  $("assetBtnCaseImport").onclick = () => $("libCaseImportFile").click();
+  $("assetBtnCaseExtract").onclick = openCaseExtract;
+  $("assetBtnCaseDistill").onclick = distillSelectedFromLibrary;
+  $("assetSearch").addEventListener("input", () => {
+    S.lib.search = $("assetSearch").value;
+    if (S.lib.tab === "cases") renderCaseLibList();
+    else if (S.lib.tab === "checklist") renderLibDrawer();
+  });
+  $("assetRootInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { saveLibDrawerRoot(); loadLibraryDrawer(); }
+  });
+  $("assetMode").onchange = () => { saveLibDrawerRoot(); loadLibraryDrawer(); };
   $("btnLibraryClose").onclick = () => $("libraryModal").classList.add("hidden");
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
@@ -4324,6 +4828,7 @@ function boot() {
     if (!$("caseDetailModal").classList.contains("hidden")) { closeCaseDetail(); return; }
     if (!$("manualModal").classList.contains("hidden")) { closeManualModal(); return; }
     if (!$("libraryModal").classList.contains("hidden")) { $("libraryModal").classList.add("hidden"); return; }
+    if (!$("docDrawer").classList.contains("hidden")) { closeDocDrawer(); return; }
     if (!$("libDrawer").classList.contains("hidden")) { closeLibDrawer(); return; }
     if (!$("gateModal").classList.contains("hidden")) closeGateToPeek();
   });
@@ -4332,12 +4837,12 @@ function boot() {
   renderCfgChips();
   updateCfgBtn();
   loadHealth();
-  refreshSessions();
 
-  // 断线/误关浏览器恢复：自动回到上次会话（服务端 run 仍在推进时直接接上实时进度）
-  const lastTid = localStorage.getItem("df-last-tid");
-  if (lastTid) openSession(lastTid);
-  else showEmptyState();
+  // 首页 = 工作台；任务在后台继续推进，点进任务再按游标接上实时进度
+  showWorkbench();
+  setInterval(() => {
+    if ((S.view === "workbench" || S.view === "tasks") && !document.hidden) refreshSessions();
+  }, 5000);
 }
 
 boot();

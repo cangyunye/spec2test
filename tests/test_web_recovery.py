@@ -77,6 +77,13 @@ def test_snapshot_and_list_expose_running_and_last_seq(client):
     assert "running" in entry and "last_seq" in entry
 
 
+def test_delete_session_does_not_deadlock(client):
+    tid = _create_session(client)
+    r = client.delete(f"/api/sessions/{tid}")
+    assert r.status_code == 200 and r.json()["deleted"] == tid
+    assert client.get(f"/api/sessions/{tid}").status_code == 404
+
+
 def test_post_message_conflicts_when_session_running(client):
     tid = _create_session(client)
     ws._bus(tid).running = True  # 模拟已有 run 在推进
