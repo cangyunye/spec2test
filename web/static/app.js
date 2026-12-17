@@ -35,6 +35,12 @@ const S = {
   lib: { root: "", tree: [], exists: true, search: "",       // TC-CHECKLIST 浏览抽屉数据（/api/library 全量缓存）
          tab: "checklist", cases: [], threads: [], casesRoot: "",
          extract: null },  // 文本提取会话：{cases, srcLabel}（/api/case-library/extract 产出的勾选表格）
+  wb: {
+    pages: { todo: 1, assets: 1, done: 1, notes: 1 },
+    loaded: false, loading: false,
+    assets: [], checklistItems: 0, casesTotal: 0,
+    notes: [], noteLines: 0,
+  },
 };
 
 /* 全局环境文档库 + 代码仓库库（配置弹层 / 右侧「环境/代码源」页签共用） */
@@ -2082,8 +2088,9 @@ function showLibDrawer() {
   return body;
 }
 
-async function openAssetsPage(tab = "checklist") {
+async function openAssetsPage(tab = "checklist", rel = "") {
   const wanted = typeof tab === "string" ? tab : "checklist";
+  const wantedRel = typeof rel === "string" ? rel : "";
   leaveTaskSurface();
   $("libDrawerBody").innerHTML = "";
   $("envBody").innerHTML = "";
@@ -2101,7 +2108,10 @@ async function openAssetsPage(tab = "checklist") {
   }
   loadLibDrawerRoots();
   if (S.lib.tab === "cases") await loadCaseLibrary();
-  else await loadLibraryDrawer();
+  else {
+    await loadLibraryDrawer();
+    if (wantedRel) flashLibRow(wantedRel);
+  }
 }
 
 async function openEnvPage() {
@@ -2115,12 +2125,17 @@ async function openEnvPage() {
 
 /* ── 需求记事本（业务线 / 时间线 / 可选拷问与方案）──────────────── */
 
-async function openNotebookPage() {
+async function openNotebookPage(lineId, entryId) {
+  // onclick 直绑时首个参数是事件，只认字符串
+  const lid = typeof lineId === "string" ? lineId : "";
+  const eid = typeof entryId === "string" ? entryId : "";
   leaveTaskSurface();
   setView("notebook");
   NB.entryId = null; NB.detail = null; NB.newEntryOpen = false;
   closeNbLineForm();
+  if (lid) NB.lineId = lid;
   await loadNotebooks();
+  if (lid && eid && NB.lineId === lid) await openNotebookEntry(eid);
 }
 
 async function loadNotebooks() {
@@ -4120,6 +4135,7 @@ function showWorkbench() {
   setView("workbench");
   renderWorkbench();
   refreshSessions();
+  refreshWorkbenchPanels();
 }
 
 function showTasksPage() {
@@ -4129,21 +4145,169 @@ function showTasksPage() {
   refreshSessions();
 }
 
-function wbSection(title, hint, count, rows, emptyText, emptyGood) {
-  const sec = h("section", "wb-section");
+function wbTimeValue(iso) {
+  const t = new Date(iso).getTime();
+  return Number.isFinite(t) ? t : 0;
+}
+
+async function refreshWorkbenchPanels() {
+  const wb = S.wb;
+  if (wb.loading) return;
+  wb.loading = true;
+  try {
+    const [libRes, caseRes, nbRes] = await Promise.allSettled([
+      api("/api/library"),
+      api("/api/case-library"),
+      api("/api/notebooks"),
+    ]);
+    const assetRows = [];
+    let checklistItems = 0;
+    if (libRes.status === "fulfilled") {
+      const tree = (libRes.value && libRes.value.tree) || [];
+      const nodes = [];
+      tree.forEach((biz) => { nodes.push(biz); (biz.children || []).forEach((sub) => nodes.push(sub)); });
+      nodes.forEach((n) => {
+        const count = Number(n.item_count || 0);
+        checklistItems += count;
+        assetRows.push({
+          kind: "清单",
+          title: n.name || n.rel_dir || "未命名业务",
+          meta: [n.rel_dir || "", `${count} 条`],
+          time: n.updated || "",
+          go: () => openAssetsPage("checklist", n.rel_dir || ""),
+        });
+      });
+    }
+    let casesTotal = 0;
+    if (caseRes.status === "fulfilled") {
+      const d = caseRes.value || {};
+      const threads = d.threads || [];
+      const cases = d.cases || [];
+      casesTotal = cases.length || threads.reduce((a, t) => a + Number(t.count || 0), 0);
+      threads.forEach((t) => {
+        assetRows.push({
+          kind: "用例",
+          title: t.thread_id || "未命名来源",
+          meta: [`${Number(t.count || 0)} 条用例`, "跨会话用例库"],
+          time: t.last_adopted_at || "",
+          go: () => openAssetsPage("cases"),
+        });
+      });
+    }
+    assetRows.sort((a, b) => wbTimeValue(b.time) - wbTimeValue(a.time));
+    const notes = [];
+    let noteLines = 0;
+    if (nbRes.status === "fulfilled") {
+      const lines = (nbRes.value && nbRes.value.lines) || [];
+      noteLines = lines.length;
+      lines.forEach((line) => {
+        (line.entries || []).forEach((e) => {
+          notes.push({
+            title: e.title || e.id || "未命名需求",
+            meta: [
+              line.name || line.id || "",
+              NB_CHANGE_TYPES[e.change_type] || e.change_type || "新增",
+              ...(e.has_plan ? ["方案"] : []),
+            ],
+            time: e.updated_at || e.created_at || "",
+            go: () => openNotebookPage(line.id, e.id),
+          });
+        });
+      });
+    }
+    notes.sort((a, b) => wbTimeValue(b.time) - wbTimeValue(a.time));
+    wb.assets = assetRows;
+    wb.checklistItems = checklistItems;
+    wb.casesTotal = casesTotal;
+    wb.notes = notes;
+    wb.noteLines = noteLines;
+    wb.loaded = true;
+  } finally {
+    wb.loading = false;
+    if (S.view === "workbench") renderWorkbench();
+  }
+}
+
+function wbPaged(key, items, size) {
+  const pages = Math.max(1, Math.ceil(items.length / size));
+  const page = Math.min(Math.max(1, S.wb.pages[key] || 1), pages);
+  S.wb.pages[key] = page;
+  return { page, pages, items: items.slice((page - 1) * size, page * size) };
+}
+
+function wbPager(key, total, paged) {
+  const foot = h("div", "wb-pager");
+  foot.appendChild(h("span", "wb-pager-total", `共 ${total} 条`));
+  const nav = h("div", "wb-pager-nav");
+  const turn = (n) => { S.wb.pages[key] = n; renderWorkbench(); };
+  const prev = h("button", "wb-page-btn", "‹ 上一页");
+  prev.type = "button";
+  prev.disabled = paged.page <= 1;
+  prev.onclick = () => turn(paged.page - 1);
+  const pos = h("span", "wb-pager-pos", `${paged.page} / ${paged.pages}`);
+  const next = h("button", "wb-page-btn", "下一页 ›");
+  next.type = "button";
+  next.disabled = paged.page >= paged.pages;
+  next.onclick = () => turn(paged.page + 1);
+  nav.append(prev, pos, next);
+  foot.appendChild(nav);
+  return foot;
+}
+
+function wbPanel(key, opts) {
+  const total = opts.items.length;
+  const paged = wbPaged(key, opts.items, opts.pageSize);
+  const sec = h("section", "wb-section wb-panel");
   const head = h("div", "wb-sec-head");
-  head.appendChild(h("h3", null, title));
-  head.appendChild(h("span", "count", String(count)));
-  if (hint) head.appendChild(h("span", "wb-sec-hint", hint));
+  head.appendChild(h("h3", null, opts.title));
+  head.appendChild(h("span", "count", String(total)));
+  if (opts.hint) head.appendChild(h("span", "wb-sec-hint", opts.hint));
+  if (opts.onMore) {
+    const more = h("button", "wb-more", opts.moreLabel || "查看全部 →");
+    more.type = "button";
+    more.onclick = opts.onMore;
+    head.appendChild(more);
+  }
   sec.appendChild(head);
-  if (!rows.length) {
-    sec.appendChild(h("div", "wb-empty" + (emptyGood ? " good" : ""), emptyText));
+  const body = h("div", "wb-panel-body");
+  if (opts.loading) {
+    body.appendChild(h("div", "wb-empty", "加载中…"));
+  } else if (!total) {
+    body.appendChild(h("div", "wb-empty" + (opts.emptyGood ? " good" : ""), opts.emptyText));
   } else {
     const list = h("div", "wb-list");
-    rows.forEach((row) => list.appendChild(row));
-    sec.appendChild(list);
+    paged.items.forEach((item) => list.appendChild(opts.rowEl(item)));
+    body.appendChild(list);
   }
+  sec.appendChild(body);
+  sec.appendChild(wbPager(key, total, paged));
   return sec;
+}
+
+function wbSimpleRow(item) {
+  const row = h("div", "wb-row");
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
+  const open = () => { if (typeof item.go === "function") item.go(); };
+  row.onclick = open;
+  row.onkeydown = (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
+  };
+  if (item.kind) row.appendChild(h("span", "wb-tag", item.kind));
+  const main = h("div", "wb-row-main");
+  main.appendChild(h("div", "wb-row-title", item.title));
+  const metaParts = (item.meta || []).filter(Boolean);
+  if (metaParts.length) {
+    const meta = h("div", "wb-row-meta");
+    metaParts.forEach((p) => meta.appendChild(h("span", null, String(p))));
+    main.appendChild(meta);
+  }
+  row.appendChild(main);
+  const side = h("div", "wb-row-side");
+  const t = fmtShortTime(item.time);
+  if (t) side.appendChild(h("span", "wb-time", t));
+  row.appendChild(side);
+  return row;
 }
 
 function deleteSessionFromRow(s, btn) {
@@ -4199,36 +4363,63 @@ function wbTaskRow(s, opts = {}) {
 function renderWorkbench() {
   const box = $("wbBody");
   if (!box) return;
+  const wb = S.wb;
   const data = S.sessions || [];
-  const gates = data.filter((s) => s.gate);
-  const active = data.filter((s) => !s.gate && (s.status === "running" || s.status === "resumable"));
-  const recentDone = data.filter((s) => !s.gate && s.status === "done").slice(0, 5);
-  $("wbSub").textContent = `待处理门禁 ${gates.length} · 进行中 / 可继续 ${active.length}`;
+  const byTimeDesc = (a, b) => wbTimeValue(b.updated_at) - wbTimeValue(a.updated_at);
+  const todo = data
+    .filter((s) => s.gate || s.status === "running" || s.status === "resumable")
+    .slice().sort(byTimeDesc);
+  const recentDone = data
+    .filter((s) => !s.gate && s.status === "done")
+    .slice().sort(byTimeDesc);
+  const gates = data.filter((s) => s.gate).length;
+  $("wbSub").textContent = `待处理门禁 ${gates} · 待我处理 ${todo.length} · 已完成 ${recentDone.length}`;
   box.innerHTML = "";
-  box.appendChild(wbSection(
-    "待我处理",
-    "需求确认 / 人工验收",
-    gates.length,
-    gates.map((s) => wbTaskRow(s, { gate: true })),
-    "暂无待处理门禁。任务停在需求确认或人工验收时会出现在这里。",
-    true,
-  ));
-  box.appendChild(wbSection(
-    "进行中 / 可继续",
-    "后台运行中或停留在断点的任务",
-    active.length,
-    active.map((s) => wbTaskRow(s)),
-    "当前没有正在运行或可继续的任务。",
-    true,
-  ));
-  box.appendChild(wbSection(
-    "最近完成",
-    "仅显示最近 5 条 · 全部任务在「任务」页",
-    recentDone.length,
-    recentDone.map((s) => wbTaskRow(s)),
-    "暂无已完成任务。",
-    false,
-  ));
+  box.appendChild(wbPanel("todo", {
+    title: "待我处理",
+    hint: "门禁 / 进行中 / 可继续",
+    items: todo,
+    pageSize: 5,
+    loading: false,
+    emptyText: "暂无待处理任务。任务停在需求确认、人工验收或等待继续时会出现在这里。",
+    emptyGood: true,
+    rowEl: (s) => wbTaskRow(s, { gate: !!s.gate }),
+    onMore: showTasksPage,
+    moreLabel: "全部任务 →",
+  }));
+  box.appendChild(wbPanel("assets", {
+    title: "测试资产",
+    hint: `清单 ${wb.checklistItems} 条 · 用例 ${wb.casesTotal} 条`,
+    items: wb.assets,
+    pageSize: 5,
+    loading: !wb.loaded,
+    emptyText: "暂无测试资产。可在「测试资产」页沉淀清单或登记用例。",
+    rowEl: wbSimpleRow,
+    onMore: () => openAssetsPage(S.lib.tab === "cases" ? "cases" : "checklist"),
+    moreLabel: "打开资产 →",
+  }));
+  box.appendChild(wbPanel("done", {
+    title: "最近完成",
+    hint: "按完成时间倒序",
+    items: recentDone,
+    pageSize: 5,
+    loading: false,
+    emptyText: "暂无已完成任务。",
+    rowEl: (s) => wbTaskRow(s),
+    onMore: () => { S.taskFilter = "done"; showTasksPage(); },
+    moreLabel: "已完成任务 →",
+  }));
+  box.appendChild(wbPanel("notes", {
+    title: "需求记事本",
+    hint: `业务线 ${wb.noteLines} 条`,
+    items: wb.notes,
+    pageSize: 5,
+    loading: !wb.loaded,
+    emptyText: "暂无需求条目。到「需求记事本」创建业务线与条目。",
+    rowEl: wbSimpleRow,
+    onMore: () => openNotebookPage(),
+    moreLabel: "打开记事本 →",
+  }));
 }
 
 const TASK_FILTERS = [
