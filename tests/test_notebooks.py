@@ -75,6 +75,28 @@ class TestStore:
         assert nb.delete_line(line["id"], root=root)
         assert nb.list_lines(root=root) == []
 
+    def test_entry_links_backlinks_and_broken(self, tmp_path):
+        root = tmp_path / "nb"
+        old_line = nb.save_line("user-auth", name="用户鉴权", root=root)
+        old = nb.create_entry(old_line["id"], title="旧登录流程", note="旧笔记", root=root)
+        new_line = nb.save_line("order", name="订单", root=root)
+        ref = f"{old_line['id']}/{old['id']}"
+        new = nb.create_entry(
+            new_line["id"], title="新功能", root=root,
+            note=f"参考 [{old['title']}](notebook:{ref}) 和 [坏链](notebook:no-such-line/no-entry)",
+        )
+        entry = nb.get_entry(new_line["id"], new["id"], root=root)
+        assert [l["ref"] for l in entry["links"]] == [ref, "no-such-line/no-entry"]
+        assert entry["links"][0]["exists"] and entry["links"][0]["target_title"] == "旧登录流程"
+        assert not entry["links"][1]["exists"]
+        old_entry = nb.get_entry(old_line["id"], old["id"], root=root)
+        assert [b["ref"] for b in old_entry["backlinks"]] == [f"{new_line['id']}/{new['id']}"]
+        assert old_entry["backlinks"][0]["line_name"] == "订单"
+        # 链接去重；非法格式忽略
+        assert nb.extract_links(f"[a](notebook:{ref}) [b](notebook:{ref}) [c](notebook:../bad)") == [
+            {"ref": ref, "title": "a"}
+        ]
+
     def test_ref_validation_and_empty_content(self, tmp_path):
         root = tmp_path / "nb"
         line = nb.save_line("refund", name="退款", root=root)
@@ -191,6 +213,10 @@ class TestWebApi:
             assert not out["plan"].startswith("```")
             entry = c.get(f"/api/notebooks/lines/{lid}/entries/{eid}").json()["entry"]
             assert entry["plan"] == out["plan"]
+            # 条目索引与内链写法进入提示词
+            assert "notebook:" in calls[0][0]
+            assert f"{lid}/{eid}" not in calls[0][0]  # 索引排除自身
+            assert entry["links"] == [] and entry["backlinks"] == []
 
     def test_line_update_and_error_routes(self):
         with TestClient(app) as c:

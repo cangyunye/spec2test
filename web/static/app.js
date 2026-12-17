@@ -2332,13 +2332,128 @@ function renderNbTimeline() {
   main.appendChild(tl);
 }
 
+/* 编辑器内链助手：输入 / 弹出需求条目选择菜单，选中插入 [标题](notebook:<line>/<entry>) */
+function nbLinkCandidates(query, excludeRef) {
+  const q = String(query || "").toLowerCase();
+  const out = [];
+  (NB.lines || []).forEach((line) => {
+    (line.entries || []).forEach((e) => {
+      const ref = `${line.id}/${e.id}`;
+      if (ref === excludeRef) return;
+      const hay = `${e.title || ""} ${line.name || ""} ${ref}`.toLowerCase();
+      if (q && !hay.includes(q)) return;
+      out.push({
+        ref, lineId: line.id, lineName: line.name || line.id,
+        entryId: e.id, title: e.title || e.id,
+        sameLine: line.id === NB.lineId, createdAt: e.created_at || "",
+      });
+    });
+  });
+  out.sort((a, b) => (Number(b.sameLine) - Number(a.sameLine)) || String(b.createdAt).localeCompare(String(a.createdAt)));
+  return out.slice(0, 8);
+}
+
+function attachNbSlash(ta, excludeRef) {
+  const wrap = h("div", "nb-slash-wrap");
+  const menu = h("div", "nb-slash-menu hidden");
+  wrap.append(ta, menu);
+  let state = { open: false, start: -1, items: [], active: 0 };
+  const close = () => { state.open = false; menu.classList.add("hidden"); };
+  const render = () => {
+    menu.innerHTML = "";
+    if (!state.items.length) menu.appendChild(h("div", "nb-slash-empty", "没有匹配的需求条目"));
+    state.items.forEach((item, idx) => {
+      const row = h("button", "nb-slash-item" + (idx === state.active ? " active" : ""));
+      row.type = "button";
+      row.appendChild(h("span", "nb-slash-title", item.title));
+      row.appendChild(h("span", "nb-slash-meta", `${item.lineName}${item.sameLine ? " · 本业务线" : ""}${item.createdAt ? " · " + (fmtShortTime(item.createdAt) || item.createdAt) : ""}`));
+      row.addEventListener("mousedown", (ev) => { ev.preventDefault(); choose(item); });
+      menu.appendChild(row);
+    });
+    menu.classList.remove("hidden");
+    const act = menu.querySelector(".nb-slash-item.active");
+    if (act && act.scrollIntoView) act.scrollIntoView({ block: "nearest" });
+  };
+  const choose = (item) => {
+    const caret = ta.selectionStart ?? ta.value.length;
+    const before = ta.value.slice(0, state.start);
+    const after = ta.value.slice(caret);
+    const label = String(item.title || item.ref).replace(/[\]\r\n]+/g, " ").trim() || item.ref;
+    const insert = `[${label}](notebook:${item.ref})`;
+    ta.value = before + insert + after;
+    const pos = before.length + insert.length;
+    ta.focus();
+    ta.setSelectionRange(pos, pos);
+    close();
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const update = () => {
+    const caret = ta.selectionStart ?? 0;
+    const before = ta.value.slice(0, caret);
+    const m = before.match(/(?:^|\s)\/([^\s\n]*)$/);
+    if (!m) { close(); return; }
+    const query = m[1];
+    state = { open: true, start: caret - query.length - 1, items: nbLinkCandidates(query, excludeRef), active: 0 };
+    render();
+  };
+  ta.addEventListener("input", update);
+  ta.addEventListener("click", update);
+  ta.addEventListener("keydown", (ev) => {
+    if (!state.open) return;
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      if (!state.items.length) return;
+      const delta = ev.key === "ArrowDown" ? 1 : -1;
+      state.active = (state.active + delta + state.items.length) % state.items.length;
+      render();
+    } else if (ev.key === "Enter" || ev.key === "Tab") {
+      if (state.items.length) { ev.preventDefault(); choose(state.items[state.active]); }
+    } else if (ev.key === "Escape") {
+      ev.preventDefault(); close();
+    }
+  });
+  ta.addEventListener("blur", () => setTimeout(close, 120));
+  return wrap;
+}
+
+function renderNbLinks() {
+  const box = $("nbLinksBox");
+  if (!box) return;
+  box.innerHTML = "";
+  const e = NB.detail || {};
+  const links = e.links || [], backs = e.backlinks || [];
+  if (!links.length && !backs.length) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  const group = (label, items, back) => {
+    const row = h("div", "nb-links-row");
+    row.appendChild(h("span", "nb-links-label", label));
+    items.forEach((it) => {
+      const name = (back ? it.title : (it.exists ? it.target_title : it.title)) || it.ref;
+      const lineName = back ? it.line_name : it.target_line_name;
+      const cross = it.line_id !== NB.lineId && it.exists;
+      const b = h("button", "nb-link-chip" + (it.exists ? "" : " broken"),
+        `${back ? "← " : ""}${name}${it.exists ? (cross && lineName ? `（${lineName}）` : "") : " · 目标不存在"}`);
+      b.type = "button";
+      b.title = it.ref;
+      b.onclick = () => {
+        if (!it.exists) { toast("关联目标不存在", it.ref, "err"); return; }
+        openNotebookPage(it.line_id, it.entry_id);
+      };
+      row.appendChild(b);
+    });
+    box.appendChild(row);
+  };
+  if (links.length) group("关联需求", links, false);
+  if (backs.length) group("被引用", backs, true);
+}
+
 function renderNbNewEntryForm(main) {
   const box = h("div", "nb-section");
   const titleIn = Object.assign(h("input", "nb-input"), { placeholder: "需求标题（必填，如：退款审批新增主管节点）" });
   const typeSel = h("select", "dl-select");
   Object.entries(NB_CHANGE_TYPES).forEach(([v, label]) => typeSel.appendChild(new Option(label, v)));
   const noteTa = Object.assign(h("textarea", "nb-textarea"), {
-    rows: 5, placeholder: "原始笔记：Markdown 或自然语言均可（可以先写模糊想法，稍后再用拷问聊清楚）",
+    rows: 5, placeholder: "原始笔记：Markdown 或自然语言均可；输入 / 可关联已有需求（先写模糊想法，稍后再用拷问聊清楚）",
   });
   const actions = h("div", "nb-actions");
   actions.appendChild(miniBtn("创建条目", async () => {
@@ -2357,7 +2472,7 @@ function renderNbNewEntryForm(main) {
   actions.appendChild(miniBtn("取消", () => { NB.newEntryOpen = false; renderNbTimeline(); }));
   const row = h("div", "nb-row");
   row.append(titleIn, typeSel);
-  box.append(row, noteTa, actions);
+  box.append(row, attachNbSlash(noteTa, null), actions);
   main.appendChild(box);
 }
 
@@ -2479,22 +2594,27 @@ function renderNbEntry() {
   typeSel.value = e.change_type || "new";
   headRow.append(titleIn, typeSel);
   main.appendChild(headRow);
+  const linksBox = h("div", "nb-links hidden"); linksBox.id = "nbLinksBox";
+  main.appendChild(linksBox);
+  renderNbLinks();
 
+  const selfRef = `${NB.lineId}/${e.id}`;
   const noteSec = h("div", "nb-section");
   const noteTitle = h("div", "nb-sec-title", "原始笔记");
-  noteTitle.appendChild(h("span", "nb-hint", "预先手写的 Markdown 或自然语言；需求已清晰可直接用它开新会话"));
+  noteTitle.appendChild(h("span", "nb-hint", "预先手写或自然语言；输入 / 可关联其他需求并插入内链"));
   const noteTa = Object.assign(h("textarea", "nb-textarea"), {
-    rows: 14, value: e.note || "", placeholder: "写下需求背景、现状、期望、边界……自然语言即可",
+    rows: 14, value: e.note || "", placeholder: "写下需求背景、现状、期望、边界……输入 / 可关联已有需求",
   });
   const noteActions = h("div", "nb-actions");
   noteActions.appendChild(miniBtn("保存条目", async () => {
     try {
       await nbPutEntry({ title: titleIn.value.trim(), change_type: typeSel.value, note: noteTa.value });
+      renderNbLinks();
       toast("已保存", titleIn.value.trim() || e.id);
       await refreshNotebooksData();
     } catch (err) { toast("保存失败", err.message, "err"); }
   }));
-  noteSec.append(noteTitle, noteTa, noteActions);
+  noteSec.append(noteTitle, attachNbSlash(noteTa, selfRef), noteActions);
   main.appendChild(noteSec);
 
   const chatSec = h("div", "nb-section");
@@ -2516,7 +2636,7 @@ function renderNbEntry() {
 
   const planSec = h("div", "nb-section");
   const planTitle = h("div", "nb-sec-title", "需求方案（可选）");
-  planTitle.appendChild(h("span", "nb-hint", "可由「生成方案」产出或手写；选入新会话时优先注入方案，没有方案则注入原始笔记"));
+  planTitle.appendChild(h("span", "nb-hint", "可由「生成方案」产出或手写；输入 / 可关联其他需求；选入新会话优先注入方案"));
   const planTa = Object.assign(h("textarea", "nb-textarea"), {
     id: "nbPlan", rows: 18, value: e.plan || "",
     placeholder: "## 背景与目标\n## 范围与非目标\n## 需求变更\n## 验收标准\n## 约束与风险\n## 实施任务",
@@ -2538,6 +2658,7 @@ function renderNbEntry() {
   planActions.appendChild(miniBtn("校验并保存", async () => {
     try {
       const saved = await nbPutEntry({ plan: planTa.value });
+      renderNbLinks();
       renderNbPlanHint(planHint, saved.plan_check, false);
       toast("方案已保存", saved.plan_check && saved.plan_check.ok ? "结构校验通过" : "存在缺口提示");
       await refreshNotebooksData();
@@ -2549,7 +2670,7 @@ function renderNbEntry() {
     planTa.value = "";
     planHint.className = "nb-hint"; planHint.textContent = "已清空，点「校验并保存」生效";
   }));
-  planSec.append(planTitle, planTa, planActions, planHint);
+  planSec.append(planTitle, attachNbSlash(planTa, selfRef), planActions, planHint);
   main.appendChild(planSec);
 
   renderNbChat();

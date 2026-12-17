@@ -35,13 +35,16 @@ PLAN_SECTIONS = ("背景与目标", "范围与非目标", "需求变更", "验�
 _PLACEHOLDER_RE = re.compile(r"(TODO|TBD|待定|待补充|待确认|\?\?\?)", re.I)
 _HEADING_RE = re.compile(r"^\s*##\s+(.+?)\s*$")
 _NUM_PREFIX_RE = re.compile(r"^\s*\d+[.、)\s]*")
+_LINK_RE = re.compile(r"\[([^\]]*)\]\(notebook:([^)\s]+)\)")
+_LINK_HINT = "引用其他需求条目时写成 [标题](notebook:<业务线>/<条目id>)，且只能引用条目索引里已有的条目。"
 
 CHAT_SYSTEM_PROMPT = """你是需求澄清助手，目标是把用户的需求笔记通过对话拷问、具体化为清晰可执行的方案。
 遵循 OpenSpec / Superpowers 式需求澄清约束：
 - 一次只追问一个当前最关键的信息缺口，并附上你的推荐答案（用户回复「同意」即采纳）。
 - 覆盖六个方面：背景与目标、范围与非目标、需求变更、验收标准（可独立验证）、约束与风险、实施任务。
 - 只基于用户提供或确认的事实，不编造；用户笔记已清晰时直接指出已足够，并提示可点「生成方案」。
-- 回复简洁，使用与用户相同的语言。"""
+- 回复简洁，使用与用户相同的语言。
+- """ + _LINK_HINT
 
 PLAN_SYSTEM_PROMPT = """你是需求方案整理专家。基于用户的需求笔记与澄清对话，输出一份清晰的需求方案 Markdown。
 必须严格使用以下六个二级标题，不可遗漏、改名、留空：
@@ -51,7 +54,8 @@ PLAN_SYSTEM_PROMPT = """你是需求方案整理专家。基于用户的需求�
 ## 验收标准
 ## 约束与风险
 ## 实施任务
-只输出方案 Markdown 本身，不要代码块围栏、不要额外前言后语；信息缺失处明确写「待确认：…」，不要编造。"""
+只输出方案 Markdown 本身，不要代码块围栏、不要额外前言后语；信息缺失处明确写「待确认：…」，不要编造。
+""" + _LINK_HINT
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -173,7 +177,113 @@ def _read_entry(line_dir: Path, entry_id: str, *, with_body: bool = True) -> dic
         rec["plan"] = plan
         rec["chat"] = _read_chat(chat_path)
         rec["plan_check"] = validate_plan(plan)
+        info = _link_info(line_dir, entry_id, note, plan)
+        rec["links"] = info["links"]
+        rec["backlinks"] = info["backlinks"]
     return rec
+
+
+def extract_links(text: str) -> list[dict[str, str]]:
+    """提取正文中的记事本内链 [标题](notebook:<line>/<entry>)，去重保序。"""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for m in _LINK_RE.finditer(str(text or "")):
+        try:
+            line_id, entry_id = parse_ref(m.group(2).strip())
+        except ValueError:
+            continue
+        ref = f"{line_id}/{entry_id}"
+        if ref in seen:
+            continue
+        seen.add(ref)
+        out.append({"ref": ref, "title": m.group(1).strip() or ref})
+    return out
+
+
+def _scan_entries(base: Path) -> list[dict[str, str]]:
+    """只读扫描全部业务线条目（标题 + 笔记/方案正文），用于解析内链与反链。"""
+    out: list[dict[str, str]] = []
+    if not base.is_dir():
+        return out
+    for d in sorted(base.iterdir()):
+        if not d.is_dir() or d.name.startswith(".") or not _ID_RE.match(d.name):
+            continue
+        lp = d / LINE_FILE
+        if not lp.is_file():
+            continue
+        try:
+            line_meta, _ = parse_frontmatter(lp.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        line_name = str((line_meta or {}).get("name") or d.name).strip()
+        for p in sorted(d.glob("*.md")):
+            if p.name == LINE_FILE or p.name.endswith(PLAN_SUFFIX) or p.name.startswith("."):
+                continue
+            try:
+                entry_id = validate_entry_id(p.stem)
+                meta, body = parse_frontmatter(p.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            plan_path = d / f"{entry_id}{PLAN_SUFFIX}"
+            plan_text = ""
+            if plan_path.is_file():
+                try:
+                    plan_text = plan_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    plan_text = ""
+            out.append({
+                "ref": f"{d.name}/{entry_id}",
+                "line_id": d.name,
+                "line_name": line_name,
+                "entry_id": entry_id,
+                "title": str((meta or {}).get("title") or entry_id).strip(),
+                "text": f"{body}\n{plan_text}",
+            })
+    return out
+
+
+def _link_info(line_dir: Path, entry_id: str, note: str, plan: str) -> dict[str, Any]:
+    entries = _scan_entries(line_dir.parent)
+    by_ref = {e["ref"]: e for e in entries}
+    links: list[dict[str, Any]] = []
+    for item in extract_links(f"{note}\n{plan}"):
+        line_id, target_id = parse_ref(item["ref"])
+        target = by_ref.get(item["ref"])
+        links.append({
+            "ref": item["ref"],
+            "title": item["title"],
+            "target_title": target["title"] if target else "",
+            "target_line_name": target["line_name"] if target else "",
+            "line_id": line_id,
+            "entry_id": target_id,
+            "exists": bool(target),
+        })
+    my_ref = f"{line_dir.name}/{entry_id}"
+    backlinks: list[dict[str, Any]] = []
+    for e in entries:
+        if e["ref"] == my_ref:
+            continue
+        for item in extract_links(e["text"]):
+            if item["ref"] == my_ref:
+                backlinks.append({
+                    "ref": e["ref"],
+                    "title": e["title"],
+                    "target_title": item["title"],
+                    "line_id": e["line_id"],
+                    "line_name": e["line_name"],
+                    "entry_id": e["entry_id"],
+                    "exists": True,
+                })
+                break
+    return {"links": links, "backlinks": backlinks}
+
+
+def _entry_index_prompt(base: Path, exclude_ref: str = "", limit: int = 80) -> str:
+    entries = [e for e in _scan_entries(base) if e["ref"] != exclude_ref][:limit]
+    if not entries:
+        return ""
+    lines = [f"- {e['ref']} 《{e['title']}》（业务线：{e['line_name']}）" for e in entries]
+    return "条目索引（引用时只能从这里选）：\n" + "\n".join(lines)
 
 
 def list_entries(line_dir: Path) -> list[dict[str, Any]]:
@@ -533,7 +643,7 @@ def _strip_fences(text: str) -> str:
     return m.group(1).strip() if m else t
 
 
-def _entry_context(entry: dict[str, Any]) -> str:
+def _entry_context(entry: dict[str, Any], base: Path | None = None) -> str:
     parts = [
         f"业务线：{entry.get('line_id')}",
         f"需求条目标题：{entry.get('title')}",
@@ -543,6 +653,10 @@ def _entry_context(entry: dict[str, Any]) -> str:
     plan = str(entry.get("plan") or "").strip()
     if plan:
         parts.append("\n# 当前方案\n" + plan)
+    if base is not None:
+        index = _entry_index_prompt(base, f"{entry.get('line_id')}/{entry.get('id')}")
+        if index:
+            parts.append("\n# " + index)
     return "\n".join(parts)
 
 
@@ -574,7 +688,7 @@ async def chat_entry(
     entry = _read_entry(d, entry_id, with_body=True)
     _, _, chat_path = _entry_paths(d, entry_id)
     chat_history = _history_messages(entry["chat"])
-    system_prompt = CHAT_SYSTEM_PROMPT + "\n\n" + _entry_context(entry)
+    system_prompt = CHAT_SYSTEM_PROMPT + "\n\n" + _entry_context(entry, base)
     meta: dict[str, Any] = {}
     from . import llm_agent
     from .llm_client import invoke_text
@@ -601,7 +715,7 @@ async def generate_plan(
     entry = _read_entry(d, entry_id, with_body=True)
     md_path, plan_path, _ = _entry_paths(d, entry_id)
     chat_history = _history_messages(entry["chat"])
-    system_prompt = PLAN_SYSTEM_PROMPT + "\n\n" + _entry_context(entry)
+    system_prompt = PLAN_SYSTEM_PROMPT + "\n\n" + _entry_context(entry, base)
     meta: dict[str, Any] = {}
     from . import llm_agent
     from .llm_client import invoke_text
@@ -636,6 +750,7 @@ __all__ = [
     "delete_entry",
     "delete_line",
     "entry_content",
+    "extract_links",
     "generate_plan",
     "get_entry",
     "get_line",
