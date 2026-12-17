@@ -451,6 +451,9 @@ textarea::placeholder, input::placeholder { color: var(--ink-4); }
 .wb-row:hover .wb-del { opacity: 1; }
 .wb-row .wb-del:hover { color: var(--err); background: var(--err-bg); }
 .wb-row .wb-del.confirm { opacity: 1; color: var(--err); font-weight: 600; }
+.wb-row input[type=checkbox] { flex-shrink: 0; cursor: pointer; }
+.task-sel-all { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ink-3); cursor: pointer; margin-right: 4px; }
+.tf-btn:disabled { opacity: .45; cursor: default; }
 
 /* 资产页 / 环境页：把原抽屉内容升为一级页面 */
 .asset-surface {

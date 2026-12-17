@@ -11,6 +11,7 @@ const S = {
   sessions: [],      // /api/sessions 最近快照（工作台 / 任务页共用）
   taskFilter: "all",
   taskQuery: "",
+  taskSel: new Set(), // 任务页批量删除勾选的 thread_id
   docTab: "summary", // 当前交付文档页签
   docPayload: null,  // /api/sessions/{tid}/docs 响应
   tid: null, running: false, gate: null, gatePayload: null,
@@ -4450,14 +4451,57 @@ function deleteSessionFromRow(s, btn) {
     .catch((err) => toast("删除失败", err.message, "err"));
 }
 
+async function deleteSelectedTasks() {
+  const ids = [...S.taskSel];
+  if (!ids.length) return;
+  if (!confirm(`确认删除选中的 ${ids.length} 个任务？删除后不可恢复。`)) return;
+  const btn = $("taskBulkDel");
+  btn.disabled = true;
+  btn.textContent = "删除中…";
+  try {
+    const res = await api("/api/sessions/batch-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thread_ids: ids }),
+    });
+    const failed = res.failed || [];
+    res.deleted.forEach((tid) => S.taskSel.delete(tid));
+    if (ids.includes(S.tid)) {
+      S.tid = null;
+      localStorage.removeItem("df-last-tid");
+    }
+    toast(
+      failed.length ? `已删除 ${res.deleted.length} 个，失败 ${failed.length} 个` : `已删除 ${res.deleted.length} 个任务`,
+      failed.length ? "运行中的任务需等流程结束或被跳过" : "",
+      failed.length ? "err" : undefined,
+    );
+    await refreshSessions();
+  } catch (err) {
+    toast("批量删除失败", err.message, "err");
+  } finally {
+    renderTaskList();
+  }
+}
+
 function wbTaskRow(s, opts = {}) {
   const row = h("div", "wb-row" + (opts.gate ? " gate" : ""));
   row.setAttribute("role", "button");
   row.tabIndex = 0;
   row.onclick = () => openSession(s.thread_id);
   row.onkeydown = (e) => {
+    if (e.target !== row) return;
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openSession(s.thread_id); }
   };
+  if (opts.selectable) {
+    const cb = h("input");
+    cb.type = "checkbox";
+    cb.checked = !!opts.selected;
+    cb.title = "选择任务";
+    cb.onclick = (e) => e.stopPropagation();
+    cb.onkeydown = (e) => e.stopPropagation();
+    cb.onchange = () => opts.onSelect(cb.checked);
+    row.appendChild(cb);
+  }
   const main = h("div", "wb-row-main");
   main.appendChild(h("div", "wb-row-title", s.title || "（未命名需求）"));
   const meta = h("div", "wb-row-meta");
@@ -4577,12 +4621,36 @@ function renderTaskList() {
   });
   const box = $("tasksBody");
   box.innerHTML = "";
+  const validIds = new Set(data.map((s) => s.thread_id));
+  [...S.taskSel].forEach((tid) => { if (!validIds.has(tid)) S.taskSel.delete(tid); });
+  const listIds = list.map((s) => s.thread_id);
+  const picked = listIds.filter((tid) => S.taskSel.has(tid)).length;
+  const selAll = $("taskSelAll");
+  selAll.checked = !!listIds.length && picked === listIds.length;
+  selAll.indeterminate = picked > 0 && picked < listIds.length;
+  selAll.disabled = !listIds.length;
+  selAll.onchange = () => {
+    listIds.forEach((tid) => (selAll.checked ? S.taskSel.add(tid) : S.taskSel.delete(tid)));
+    renderTaskList();
+  };
+  const bulkBtn = $("taskBulkDel");
+  bulkBtn.disabled = !S.taskSel.size;
+  bulkBtn.textContent = S.taskSel.size ? `删除选中 ${S.taskSel.size}` : "删除选中";
   if (!list.length) {
     box.appendChild(h("div", "wb-empty",
       data.length ? "没有匹配的任务，换个筛选或关键词试试。" : "暂无任务，点右上角「＋ 新建任务」开始。"));
     return;
   }
-  list.forEach((s) => box.appendChild(wbTaskRow(s, { gate: !!s.gate, deletable: true })));
+  list.forEach((s) => box.appendChild(wbTaskRow(s, {
+    gate: !!s.gate,
+    deletable: true,
+    selectable: true,
+    selected: S.taskSel.has(s.thread_id),
+    onSelect: (on) => {
+      if (on) S.taskSel.add(s.thread_id); else S.taskSel.delete(s.thread_id);
+      renderTaskList();
+    },
+  })));
 }
 
 function renderTaskHeader() {
@@ -5965,6 +6033,7 @@ function boot() {
     S.taskQuery = $("taskSearch").value;
     renderTaskList();
   });
+  $("taskBulkDel").onclick = deleteSelectedTasks;
   $("taskGateBtn").onclick = () => {
     if (S.gate) reopenGate();
     else if (S.tid) openSession(S.tid);

@@ -913,7 +913,7 @@ def list_sessions() -> list[dict[str, Any]]:
     rows.sort(key=lambda r: str(r[1] or ""), reverse=True)
     graph = build_graph_with_providers()
     out: list[dict[str, Any]] = []
-    for tid, latest_ckpt in rows[:50]:
+    for tid, latest_ckpt in rows:
         running = _session_running(tid)
         entry: dict[str, Any] = {
             "thread_id": tid, "title": "", "stage": "clarify", "has_graph": False,
@@ -1084,6 +1084,28 @@ def delete_session(tid: str) -> dict[str, Any]:
     _clear_run_mark(tid)
     _buses.pop(tid, None)
     return {"deleted": tid}
+
+
+class BatchDeleteBody(BaseModel):
+    thread_ids: list[str]
+
+
+@app.post("/api/sessions/batch-delete")
+def batch_delete_sessions(body: BatchDeleteBody) -> dict[str, Any]:
+    deleted: list[str] = []
+    failed: list[dict[str, str]] = []
+    for tid in body.thread_ids:
+        if not _thread_exists(tid):
+            failed.append({"thread_id": tid, "error": "会话不存在"})
+            continue
+        if _session_running(tid):
+            failed.append({"thread_id": tid, "error": "正在推进中"})
+            continue
+        checkpoint_delete_thread(tid)
+        _clear_run_mark(tid)
+        _buses.pop(tid, None)
+        deleted.append(tid)
+    return {"deleted": deleted, "failed": failed}
 
 
 # ═══════════════════════════════════════════════════════════════════

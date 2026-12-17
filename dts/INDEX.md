@@ -1,6 +1,12 @@
 # dts 问题档案索引
 
-共 7 条 · 未解决 0 · 已解决 7 · 更新于 2026-12-16T22:58:34+08:00
+共 8 条 · 未解决 0 · 已解决 8 · 更新于 2026-12-17T22:17:19+08:00
+
+## fix-tasks
+
+| id | 日期 | 摘要 | 状态 |
+|----|------|------|------|
+| [fix-tasks_delete-task-count-not-decreasing](fix-tasks_delete-task-count-not-decreasing/dts.md) | 2026-12-17 | 任务页点击删除后提示已删除任务,但任务列表/计数没有实际减少(仍为50个任务) | resolved |
 
 ## fix-doc-ui
 

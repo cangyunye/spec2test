@@ -93,6 +93,10 @@
           <div class="task-tools">
             <input id="taskSearch" class="task-search" placeholder="检索任务标题 / 环境 / 仓库…" spellcheck="false">
             <div id="taskFilters" class="task-filters"></div>
+            <div class="task-filters">
+              <label class="task-sel-all"><input id="taskSelAll" type="checkbox"> 全选当前列表</label>
+              <button id="taskBulkDel" class="tf-btn" type="button" disabled>删除选中</button>
+            </div>
           </div>
           <div id="tasksBody" class="wb-list"></div>
         </div>
