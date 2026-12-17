@@ -7,13 +7,11 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from devflow.errors import (
     CIRCUIT_OPEN,
-    CLI_EXIT_ERROR,
     CLI_NOT_FOUND,
     CLI_TIMEOUT,
     DEADLINE_EXCEEDED,
@@ -28,11 +26,8 @@ from devflow.errors import (
     LLM_OUTPUT_FORMAT,
     LLM_RATE_LIMIT,
     LLM_REFUSED,
-    LLM_TOKEN_BUDGET,
     LLM_UPSTREAM,
     NODE_CONTEXT,
-    CliExitError,
-    CliIndexMissingError,
     CliNotFoundError,
     CliTimeoutError,
     CircuitOpenError,
@@ -48,7 +43,6 @@ from devflow.errors import (
     LlmOutputFormatError,
     LlmRateLimitError,
     LlmRefusedError,
-    LlmTokenBudgetError,
     LlmUpstreamError,
     NodeContextError,
     RetryPolicy,
@@ -58,7 +52,6 @@ from devflow.resilience import (
     CircuitBreaker,
     TokenBudget,
     dead_letter_record,
-    default_breaker,
     retry_with_backoff,
 )
 

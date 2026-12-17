@@ -5,15 +5,13 @@
 """
 from __future__ import annotations
 
-import asyncio
-import os
 import sqlite3
 from pathlib import Path
 
 import pytest
 
 from devflow import config, orchestrator, schemas
-from devflow.nodes.clarify import _merge_requirement, clarify_extract
+from devflow.nodes.clarify import _merge_requirement
 from devflow.nodes.compress import compress_messages
 
 

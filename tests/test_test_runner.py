@@ -1,7 +1,6 @@
 """test_runner 单元测试：真实子进程跑 pytest + junit 解析。"""
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import pytest

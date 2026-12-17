@@ -25,7 +25,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .config import settings
 from .doc_reader import read_doc  # noqa: F401 — 对外 re-export（兼容旧导入路径）
 from .errors import CLARIFY_LOOP_EXHAUSTED
 from .events import events_from_stream
@@ -349,7 +348,6 @@ def run_spec(
     from langchain_core.messages import HumanMessage
     from langgraph.types import Command
 
-    from .config import settings
     from .orchestrator import build_graph_with_providers, initial_state
     from .cli import apply_assignments
 
@@ -363,8 +361,6 @@ def run_spec(
     journal = SpecJournal()
 
     # 文档：读成文本直接喂进去（理解交给 Agent，不再分章切片）
-    from .doc_reader import read_doc
-
     doc_text = read_doc(doc_path)
     feed_text = doc_text
     journal.record("doc", path=str(doc_path), chars=len(doc_text))

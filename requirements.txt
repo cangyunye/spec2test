@@ -19,3 +19,4 @@ agent-hub-py
 # 开发/测试（pyproject 中为 [project.optional-dependencies].dev）
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
+playwright>=1.62.0  # 浏览器端到端测试；首次运行还需 python3 -m playwright install chromium

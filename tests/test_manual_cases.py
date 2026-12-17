@@ -25,7 +25,7 @@ import web.server as ws
 from devflow.auto_run import cases_to_csv
 from devflow.cli import _config
 from devflow.feature_split import next_case_id, reappend_manual_cases
-from devflow.orchestrator import build_graph_with_providers, initial_state
+from devflow.orchestrator import build_graph_with_providers
 from devflow.schemas import empty_requirement
 from web.server import app
 

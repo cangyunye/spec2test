@@ -116,6 +116,60 @@ def test_create_session_persists_checklist_business_and_rejects_bad_path():
             conn.commit()
 
 
+def test_doc_extract_and_requirement_review_routes():
+    from fastapi.testclient import TestClient
+
+    from web.server import app
+
+    tid = f"w-routes-{__import__('uuid').uuid4().hex[:8]}"
+    c = TestClient(app)
+    try:
+        r = c.post("/api/doc/extract", files={"file": ("req.md", "需求正文".encode(), "text/markdown")})
+        assert r.status_code == 200 and r.json()["text"] == "需求正文"
+        bad = c.post("/api/doc/extract", files={"file": ("req.exe", b"x", "application/octet-stream")})
+        assert bad.status_code == 415
+
+        assert c.post("/api/sessions", json={"thread_id": tid, "artifacts_auto": False}).status_code == 200
+        rr = c.get(f"/api/sessions/{tid}/requirement-review")
+        assert rr.status_code == 200 and rr.json()["pending"] is False
+        assert c.get("/api/sessions/no-such-thread/requirement-review").status_code == 404
+        dismissed = c.post(f"/api/sessions/{tid}/distill/dismiss")
+        assert dismissed.status_code == 200 and dismissed.json()["dismissed"] is True
+        assert c.get(f"/api/sessions/{tid}").json()["values"]["distill_dismissed"] is True
+    finally:
+        c.close()
+
+
+def test_checklist_tree_and_library_roots_routes(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from devflow.checklist.library import write_checklist
+    from web.server import app
+
+    lib = tmp_path / "lib"
+    monkeypatch.setenv("DEVFLOW_CHECKLIST_ROOT", str(lib))
+    write_checklist(
+        lib, "payment",
+        "---\nname: 支付\ndescription: 支付需求\nkeywords: [支付]\n---\n## 使用场景\n支付测试\n",
+        "---\nbusiness: payment\nupdated: '2026-12-17'\nsources: []\n---\n## 正向\n- [P0] 支付成功入账\n",
+    )
+    tid = f"w-tree-{__import__('uuid').uuid4().hex[:8]}"
+    c = TestClient(app)
+    try:
+        assert c.post("/api/sessions", json={"thread_id": tid, "artifacts_auto": False}).status_code == 200
+        tree = c.get(f"/api/sessions/{tid}/checklist-tree")
+        assert tree.status_code == 200
+        body = tree.json()
+        assert body["root"] == str(lib)
+        assert body["tree"]
+        assert c.get("/api/sessions/no-such-thread/checklist-tree").status_code == 404
+        roots = c.get("/api/library/roots")
+        assert roots.status_code == 200
+        assert roots.json()["default"] == str(lib) and isinstance(roots.json()["roots"], list)
+    finally:
+        c.close()
+
+
 def test_library_node_api_found_and_404(tmp_path):
     from fastapi.testclient import TestClient
 

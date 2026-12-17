@@ -22,8 +22,6 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Deque, Iterator, ParamSpec, TypeVar
 
 from .errors import (
-    CIRCUIT_OPEN,
-    DEADLINE_EXCEEDED,
     CircuitOpenError,
     DeadlineExceededError,
     DevFlowError,

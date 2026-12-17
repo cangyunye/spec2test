@@ -66,27 +66,6 @@ def events_from_stream(stream: Iterator[Any]) -> Iterator[dict[str, Any]]:
         yield from _events_for_update(node_name, update)
 
 
-async def events_from_astream(stream: Any) -> Any:
-    """异步版：与 events_from_stream 同协议。"""
-    async for item in stream:
-        if isinstance(item, tuple) and len(item) == 2 and item[0] in _STREAM_MODES:
-            mode, data = item
-            for ev in _events_for_mode(mode, data):
-                yield ev
-            continue
-        if isinstance(item, dict):
-            if "__interrupt__" in item:
-                yield _gate_event(item["__interrupt__"])
-                continue
-            node_name = next(iter(item.keys()), "")
-            update = item.get(node_name)
-        else:
-            node_name = item[0]
-            update = item[1]
-        for ev in _events_for_update(node_name, update):
-            yield ev
-
-
 def _events_for_mode(mode: str, data: Any) -> Iterator[dict[str, Any]]:
     """多流模式下按 mode 分发。"""
     if mode == "custom":
@@ -153,7 +132,7 @@ def _events_for_update(node_name: str, update: Any) -> Iterator[dict[str, Any]]:
             yield {"type": "artifact", "kind": "env",
                    "payload": {"preflight": val, "profile": update.get("env_profile")}}
         elif key == "notices" and isinstance(val, list):
-            # 节点写入的通知（如编码守卫动作）：前端按 notice.id 去重，重复推送无副作用
+            # 节点写入的通知：前端按 notice.id 去重，重复推送无副作用
             for notice in val:
                 if isinstance(notice, dict) and notice.get("id"):
                     yield {"type": "notice", "notice": notice}

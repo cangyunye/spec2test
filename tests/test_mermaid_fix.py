@@ -9,7 +9,6 @@ import asyncio
 
 import pytest
 import json
-from typing import Any
 
 from devflow.mermaid_fix import mermaid_problems, sanitize_mermaid
 

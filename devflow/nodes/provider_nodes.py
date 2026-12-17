@@ -83,12 +83,6 @@ def _apply_error_out(
     }
 
 
-def _inc_retry(node_name: str, state: GlobalState) -> dict[str, int]:
-    retry_map = copy.deepcopy(state.get("retry_count") or {})
-    retry_map[node_name] = retry_map.get(node_name, 0) + 1
-    return retry_map
-
-
 def _agent_session_state(state: GlobalState) -> dict[str, Any]:
     """取本线程的会话记录（并登记到运行时注册表，供 Provider 回查）。
 
@@ -396,15 +390,6 @@ def make_code_gen_node(providers: Providers | None = None):
         if provider_notes:
             existing = base.get("notices") or list(state.get("notices") or [])[-49:]
             base["notices"] = existing + [make_notice("info", n) for n in provider_notes]
-        guard_notes = result.get("encoding_guard") or []
-        if guard_notes:
-            # 编码守卫动作（修复 / 还原了哪些文件）：走通知渠道，不进对话流
-            base["notices"] = [
-                n for n in (base.get("notices") or state.get("notices") or []) if isinstance(n, dict)
-            ][-49:] + [
-                make_notice("warn", f"编码守卫：{n.get('path')}（{n.get('kind')}）{n.get('detail')}")
-                for n in guard_notes if isinstance(n, dict)
-            ]
         if lint_err is not None:
             base.update(lint_err)
         else:

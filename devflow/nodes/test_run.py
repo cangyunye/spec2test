@@ -306,7 +306,6 @@ def make_test_run_node():
             "script_generated": bool((state.get("test_scripts") or {}).get("generated")),
         })
         failures = res["failed"] + res["errors"]
-        test_passed = res["total"] > 0 and failures == 0
 
         if failures > 0:
             summary = _summarize_failures(res["failures"], failures)

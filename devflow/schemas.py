@@ -4,7 +4,6 @@ LLM 输出必须严格符合这些 Schema；程序读取也依赖这些字段。
 """
 from __future__ import annotations
 
-import json
 import uuid
 from typing import Any
 

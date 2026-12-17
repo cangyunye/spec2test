@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -397,12 +396,10 @@ def wrap_exception(err: BaseException, *, context: str = "") -> DevFlowError:
     if isinstance(err, FileNotFoundError) or "no such file" in combined.lower():
         return CliNotFoundError(prefixed, cause=err)
     # JSON 解码失败 → 格式类（可能是 LLM 输出坏了，也可能是 CLI 输出坏了）
-    if isinstance(err, (ValueError, json.JSONDecodeError if False else Exception)):
-        # JSONDecodeError 本身就是 ValueError 子类
-        if isinstance(err, (ValueError,)) and (
-            "json" in err_cls_name.lower() or _match(combined, ("expecting value", "unexpected "))
-        ):
-            return LlmOutputFormatError(prefixed, cause=err)
+    if isinstance(err, ValueError) and (
+        "json" in err_cls_name.lower() or _match(combined, ("expecting value", "unexpected "))
+    ):
+        return LlmOutputFormatError(prefixed, cause=err)
 
     # LLM 关键字
     if _match(combined, _CTX_OVERFLOW_HINTS):
@@ -453,7 +450,3 @@ def _parse_retry_after(err: BaseException) -> float | None:
         return float(raw)
     except (TypeError, ValueError):
         return None
-
-
-# 不把 json 暴露在模块作用域 import 里以免循环
-import json as _json  # noqa: E402

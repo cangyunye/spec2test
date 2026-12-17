@@ -1,7 +1,7 @@
 """Checklist 库数据模型：scenario.md 解析结果、路由候选树、LLM 路由/沉淀输出。"""
 from __future__ import annotations
 
-from typing import ClassVar, Optional
+from typing import ClassVar
 
 from pydantic import BaseModel, Field
 

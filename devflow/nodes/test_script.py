@@ -14,6 +14,9 @@
 """
 from __future__ import annotations
 
+# 模块名与节点函数名均以 test_ 开头，避免 pytest 误当测试用例收集
+__test__ = False
+
 import asyncio
 import logging
 import re

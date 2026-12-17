@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
 
 from .checklist.library import parse_frontmatter, validate_rel_dir
 

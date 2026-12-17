@@ -27,9 +27,11 @@
 - **文档摄入直给 Agent**：需求文档（.docx / .txt / .md）直接读成文本喂进会话（CLI `--from-doc`、Web 在消息里写路径），怎么理解、怎么拆章由 Agent 自己决定，不再有分章切片/目录层
 - **测试环境档案 + 环境预检（指导测试的前提）**：制图之后、代码检索/测试设计前自动立「测试环境档案」——平台与连接方式、部署形态（Windows 桌面 / Web 服务 / Linux 后台；脚本拉起 / Tomcat / systemd …→ 决定自动化模式）、被测组件与操作方式、数据库、变更范围（Git 仓库 / 分支 / commit 范围）、工具链、禁止事项、文件编码。确定性预检逐个确认工具是否就位（Python/pytest、Node、bash、go、rg、fd、jq、mysql、psql…）、中文环境编码（UTF-8 / GBK / CP936 / GB18030，含往返稳定性）、变更范围能否解析、组件与数据库是否可达。档案与预检结论自动落 checkpoint 并作为「测试环境档案」段注入测试设计与代码修改指令（不弹人工确认）；本机做不了的模式（远程 / 桌面 UI）如实标注、不假装执行。要改档案用 CLI：`devflow env show / set / check`（`env check` 不通过退出码 1，可在动测试前拦截）
 - **用例 → 可执行自动化脚本（按测试环境）**：用例设计完成后，按自动化模式把用例翻译成可执行 pytest 套件（本机 / 脚本 / 服务接口），并生成平台运行器（Windows `run_tests.bat`、Linux `run_tests.sh`）与 README；落在 `<项目>/.devflow_tests/`（Web 测试卡可下载脚本包 zip）。**按环境决定跑不跑**：本机模式真实跑生成的套件；远程 / 界面模式只交付脚本不执行。生成失败如实记录并退回项目现有测试，绝不伪造脚本
-- **中文环境编码安全（GBK 防错乱）**：落盘按原文件编码与行尾写回（GBK 老脚本不会被转成 UTF-8、CRLF 不会被改成 LF），解码→编码不能逐字节还原的文件拒绝改写，新内容含目标编码表示不了的字符整批拒绝；pytest 输出按子进程实际编码解码（中文 Windows 代码页 936）；agent 就地改写后的编码守卫把被转码的文件按原编码写回、中文被替换成 U+FFFD 的还原并剔除
+- **中文环境编码安全（GBK 防错乱）**：diff 落盘按原文件编码与行尾写回（GBK 老脚本不会被转成 UTF-8、CRLF 不会被改成 LF），解码→编码不能逐字节还原的文件拒绝改写，新内容含目标编码表示不了的字符整批拒绝；生成的新脚本按测试环境档案口径落盘；pytest 输出按子进程实际编码解码（中文 Windows 代码页 936）
 - **两道门禁人工把关**：① **需求确认**（制图前）：把需求字段摊开给用户核对，每个字段标注来源（用户原话 / AI 推断），只有存在 AI 推断字段时才打断——可就地修改字段值后确认，或驳回继续补充需求；② **最终验收**：驳回必须带修改意见，意见回传代码生成/测试设计节点做针对性修正。其余环节全部自动推进
-- **Web Shell（推荐）**：黑白双主题界面，聊天式单入口、LLM 逐字流式输出、节点级耗时进度、逻辑图缩放 / 平移 / 节点检查器、测试场景表筛选与 CSV / Markdown 导出
+- **Web Shell（推荐）**：黑白双主题界面，左侧五区导航——**工作台**（待处理门禁与进行中任务）、**任务**（全部任务检索/筛选）、**测试资产**（清单库与跨会话用例库）、**需求记事本**、**环境与代码源**；聊天式单入口、LLM 逐字流式输出、节点级耗时进度、逻辑图缩放 / 平移 / 节点检查器、交付文档预览、测试场景表筛选与 CSV / Markdown 导出
+- **需求记事本（业务线 → 时间线）**：按业务线沉淀需求笔记，每条需求可随时补充原始笔记；可选「拷问」式对话澄清（一轮一问 + 推荐答案）并由对话生成六段式方案（背景与目标 / 范围与非目标 / 需求变更 / 验收标准 / 约束与风险 / 实施任务，缺段或占位符会标出）；新建任务时可直接引用条目——有方案注入方案、否则注入原始笔记，自动回链会话到时间线
+- **业务线路 Runbook（setup / operation / teardown）**：验收通过且本次会话有真实测试执行记录时，可基于实际执行事实归纳业务线路草稿（预览确认后写入清单库业务目录的 `runbook.<env_id>.md`）；新步骤一律标未验证，**teardown 只注入已验证步骤**；按环境文档哈希、仓库 commit、业务 `scenario.md` 哈希做指纹校验，任一项变更即判 stale 整份不注入；来源 `thread:<tid>` 的步骤必须带逐字证据摘录，写盘前硬校验
 - **运行中终止与断点继续**：流程推进时输入框的发送键就地变「■ 终止」，点击在当前节点边界协作停下（LLM 生成近乎即时；真实测试执行等长节点等到节点收尾），断点落在最后一次节点完成的 checkpoint——输入框变「⏵ 继续」可从断点续跑，刷新页面后仍恢复该状态；终止后也可用「从此重来」回退换方向
 - **CLI 孪生客户端**：同一套图与事件协议，`devflow check-llm / new / spec / resume / list / export / env / checklist / cases`（`new --set-env` 预填档案）
 - **spec 一次性自动全流程**：`devflow spec requirements.docx` 一条命令跑完「澄清→制图→检索→生成→测试→验收」——两道门禁自动按推荐通过，需求缺口由 AI 直接脑补（逐字段标注「AI 脑补的最佳选择」，来源标 inferred），本地导出用例 CSV 与全过程 MD 报告；因跳过人工用例过滤，**不写入 checklist 库**
@@ -73,7 +75,7 @@ LLM 与执行层都走 Agent 会话。Agent 不可用时 Mock 演示兜底；纯
 ## 部署环境文档与代码仓库（全局库 + 需求绑定）
 
 - **环境文档库**（`DEVFLOW_ENVIRONMENTS_ROOT` > `<project_root>/.environments` > 全局 `data/environments/*.md`）：每个环境一份 Markdown，头部 YAML 只说明大概是什么（`name / kind(test|dev|shared) / platforms / services / apps`），正文用自然语言写服务连接（Windows/Linux SSH、可测试的 Web 地址、数据库原生客户端/JDBC 等）、应用与进程启动指引、业务启动指引、注意事项——类似 `AGENTS.md` 的主索引。Agent 按本机有无 ssh/数据库客户端/浏览器尝试连接，连不上记录原因并继续，不阻断流程。环境文档里不写代码仓库与分支。
-- **内置环境规范化技能**（`devflow/skills/environment-normalize.md`）：Web「🌐 环境 / 环境/代码源」抽屉用**最小表单**（id / name / kind + 可选的 platforms / services / apps 标签）加一个自然语言正文框；点「✦ 整理并检查」一次调用 `POST /api/environments/normalize` 补全标准头部+分节正文，并返回 2~4 条常见缺口提示（如选了 ssh 但没主机地址、选了 web 但没 URL，不阻塞保存）；预览可改后保存。Agent 不可用时做最小包裹，不编造连接信息。
+- **内置环境规范化技能**（`devflow/skills/environment-normalize.md`）：Web 左侧「环境与代码源」（顶栏「🌐 环境」快捷入口）视图用**最小表单**（id / name / kind + 可选的 platforms / services / apps 标签）加一个自然语言正文框；点「✦ 整理并检查」一次调用 `POST /api/environments/normalize` 补全标准头部+分节正文，并返回 2~4 条常见缺口提示（如选了 ssh 但没主机地址、选了 web 但没 URL，不阻塞保存）；预览可改后保存。Agent 不可用时做最小包裹，不编造连接信息。
 - **独立代码仓库库**（`DEVFLOW_REPOS_ROOT` > `<project_root>/.repos` > 全局 `data/repos/*.md`）：一份仓库只描述 `name / local_path / git_url / apps` 与说明，不绑定环境、不写分支；一个环境可部署多个应用，所以一个需求可启用多个仓库。
 - **需求/会话绑定**：在 Web「⚙ 运行配置」选择 1 个环境 + 0..N 个代码仓库（每仓 `source=local|git` + **显式 branch**；也可 `POST /api/sessions/{tid}/environment` 更新）：
   - `git` 源 branch 必填，拉取到 `data/code_sources/` 只读缓存；
@@ -95,8 +97,26 @@ LLM 与执行层都走 Agent 会话。Agent 不可用时 Mock 演示兜底；纯
 - **人改过的文档优先（方案 A）**：同步记录上次写入哈希，磁盘文档被人编辑后不会被自动覆盖；下一阶段把磁盘文档正文作为 handoff 输入注入测试设计（`SPEC.md`/`CASES.md`）与代码修改指令（`SPEC.md`/`TASKS.md`），state 只作兜底。跨会话续跑直接把 `SPEC.md` / `CASES.md` 作为 Markdown 粘贴/上传即可（现有输入入口即可用）。
 - **可配置**：全局 `.env` 的 `ARTIFACTS_DIR`、`DEVFLOW_ARTIFACTS_AUTO`、`DEVFLOW_DIAGRAM_MODE`；CLI `devflow new --artifacts/--no-artifacts --diagram off|mermaid|archify`；Web「⚙ 运行配置」在初期创建会话时即可选择是否自动生成文档与图示模式。
 - **可选图示（非阻塞）**：`mermaid` 默认内嵌；`archify` 通过 ACP 调 Agent 使用制图技能渲染到 `artifacts/<tid>/diagrams/` 并链接进 `SPEC.md`/`SUMMARY.md`。不弹门禁、不等人确认；超时/技能缺失/失败只记备注并降级 Mermaid 或跳过，不影响主流程。
-- **导出**：Web 导出条提供「老板摘要 / 设计方案 / 测试用例 / 任务清单 / 文档包」下载；CLI `devflow export` 与 `devflow spec` 一并生成到 `<out>/<tid>/`。
+- **导出**：Web 导出条提供「老板摘要 / 设计方案 / 测试用例 / 任务清单 / 文档包」下载，任务页「✎ 交付文档」按钮可在线预览四份正文；CLI `devflow export` 与 `devflow spec` 一并生成到 `<out>/<tid>/`。
 - **用例导出回灌**：导出的 CSV / JSON / `CASES.md`（分节块或 Markdown 表格，人/AI 编辑后）可通过测试卡「⬆ 导入用例」导回当前会话——合并按编号更新/追加（保留采纳），或替换全部；任意自由格式 Markdown 走 AI 提取兜底。
+
+## 需求记事本（业务线时间线）
+
+顶部/左侧导航进入「需求记事本」，按业务线（`data/notebooks/<line_id>/line.md`）组织需求条目时间线（按创建时间倒序）。每个条目保存原始笔记，并可选用 AI 辅助设计：
+
+- **拷问澄清（可选）**：与助手逐轮对话补齐背景与目标、范围与非目标、需求变更、验收标准、约束与风险、实施任务；对话落 `*.chat.jsonl`，逐轮带上历史。
+- **生成方案（可选）**：从笔记 + 对话生成六段式 Markdown 方案落 `*.plan.md`；预览会标出缺失章节与 TODO/待确认占位符；也支持直接手写方案。
+- **新建任务引用**：任务输入区的「需求记事本」下拉选择条目后填入上下文，创建会话时传 `notebook_ref`；有方案注入方案、无方案注入原始笔记，空笔记/非法引用拒绝建会话；创建成功自动把会话回链到该条目时间线。
+- **配置**：库根优先级 `DEVFLOW_NOTEBOOKS_ROOT` > `<project_root>/.notebooks`（存在时）> checkpoint 同级 `data/notebooks/`（默认 `data/notebooks`）。
+
+## 业务线路 Runbook（setup / operation / teardown）
+
+验收通过且本次会话有真实测试执行记录时，测试卡的沉淀入口可归纳业务线路（预览不落盘 → 确认后写入清单库对应业务目录 `runbook.<env_id>.md`）：
+
+- 结构：frontmatter 固化环境文档哈希 / 业务 `scenario.md` 哈希 / 各代码仓库 branch+commit / 来源会话；正文固定 `## setup`、`## operation`、`## teardown` 三节，每条步骤带来源、验证状态、证据摘录。
+- 安全边界：新步骤一律 `unverified`；`teardown` 只注入 `verified` 步骤，未验证步骤永不进提示词；`src=thread:<tid>` 的步骤缺少逐字证据直接拒收；不存原始数据/日志。
+- 指纹新鲜度：环境文档、仓库 commit 或 `scenario.md` 任一变化即 `stale`，整份不注入；沉淀时与已有 runbook 合并会保留旧步骤，`stale` 时自动把旧 `verified` 降级为 `unverified`。
+- 注入：清单路由匹配到业务后按当前会话环境加载 fresh runbook，历史参考线路注入测试设计 / 自动化脚本指令（与禁止事项冲突时以禁止事项为准）。
 
 ## 业务 Checklist 库（.checklist）
 
@@ -271,20 +291,30 @@ devflow/            核心包：编排 / 节点 / 事件 / LLM 客户端 / Provi
   testenv.py        测试环境档案（模型 / 自动填充 / 自动化模式 / 禁止事项 / 指导文本）
   preflight.py      环境预检（工具链 / 编码 / 变更范围 / 可达性）
   encoding.py       编码探测与保真读写（GBK / CP936 / GB18030 / 往返稳定性）
+  environments.py   全局部署环境文档库（自然语言规范化 / 缺口提示）
+  code_repos.py     独立代码仓库库 + 按显式分支解析本地/git 源
+  env_binding.py    需求会话的环境 + 多仓库绑定与 handoff 注入
+  notebooks.py      需求记事本（业务线 / 时间线条目 / 拷问对话 / 方案校验）
+  runbook.py        业务线路 Runbook（指纹新鲜度 / teardown 验证闸门 / 注入）
+  runbook_distill.py 从已验收会话真实执行事实归纳 runbook 草稿
+  artifacts_docs.py 交付文档产物（SUMMARY / SPEC / CASES / TASKS）+ 可选图示
   nodes/            LangGraph 节点（澄清、需求确认、制图、环境预检、检索、生成、清单路由、测试、验收）
   providers/        执行层（agenthub ACP 会话 / archify 制图 / mock 兜底 + envelope 契约）
   checklist/        业务清单库（.checklist）：扫描路由 / 沉淀归纳 / 脚手架
+  skills/           内置技能文档（environment-normalize.md 环境规范化）
 web/                Web Shell：FastAPI 服务 + 静态前端（原生 JS，无框架）
 tests/              pytest 单测（live 用例需 LLM_LIVE_TESTS=1 才执行，默认跳过）
+packages/agent-hub-py/  独立 ACP 会话库（ACP / Pi 适配，uv workspace 成员）
 QUICKSTART.md       5 分钟上手指南（推荐从这里开始）
-data/               SQLite checkpoint（会话数据）+ checklist 全局库
+data/               SQLite checkpoint（会话数据）+ checklist/environments/repos/notebooks/case_library 全局数据
 ```
 
 ## 开发
 
 ```bash
-python3 -m pytest tests/ -q          # 全量单测
-python3 -m devflow.cli check-llm     # Agent 连通性自检
+python3 -m playwright install chromium  # 首次运行前端端到端测试前安装浏览器
+python3 -m pytest -q                    # 全量单测（含 packages/agent-hub-py/tests 与 Playwright UI 端到端；live 用例默认跳过）
+python3 -m devflow.cli check-llm        # Agent 连通性自检
 ```
 
 ## 已知限制

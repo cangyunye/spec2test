@@ -12,8 +12,8 @@
     非门禁节点（半途）的会话自动 stream(None) 续跑
 
 启动：
-  cp .env.example .env   # 填 key；不填则 Mock 兜底模式
-  uvicorn web.server:app --port 8000
+  cp .env.example .env   # 按需配置 DEVFLOW_AGENT / AGENT_MODEL
+  python3 -m uvicorn web.server:app --port 8100
 """
 from __future__ import annotations
 
@@ -21,8 +21,6 @@ import asyncio
 import json
 import logging
 import os
-import re
-import shutil
 import time
 import uuid
 from collections import deque

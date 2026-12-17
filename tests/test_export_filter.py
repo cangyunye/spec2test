@@ -5,7 +5,6 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from devflow.artifacts_docs import sync_artifacts
 from devflow.orchestrator import build_graph_with_providers
 from devflow.schemas import empty_requirement
 from web.server import _config, app

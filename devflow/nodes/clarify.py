@@ -41,7 +41,6 @@ from ..errors import (
 )
 from ..llm_client import invoke_json, invoke_text
 from ..schemas import (
-    REQUIREMENT_SCHEMA,
     empty_requirement,
     validate_requirement,
 )

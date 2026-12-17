@@ -1,10 +1,8 @@
 """全局配置：从 .env / 环境变量读取。"""
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
-from typing import Any
 
 from dotenv import load_dotenv
 
@@ -87,18 +85,13 @@ class Settings:
             "APPLY_CODE_ENABLED", "1"
         ).strip().lower() not in ("0", "false", "no", "off")
         # ── 测试环境档案（env profile）+ 环境预检 ─────────────
-        # 关闭 = 回到旧行为：不预检、不弹环境门禁（排查问题 / 过渡期用）
+        # 关闭 = 跳过环境预检（排查问题 / 过渡期用）
         self.ENV_REVIEW_ENABLED: bool = os.getenv(
             "ENV_REVIEW_ENABLED", "1"
         ).strip().lower() not in ("0", "false", "no", "off")
         # 预检是否逐个工具取版本号（多起若干子进程，约零点几秒）
         self.ENV_PREFLIGHT_VERSIONS: bool = os.getenv(
             "ENV_PREFLIGHT_VERSIONS", "1"
-        ).strip().lower() not in ("0", "false", "no", "off")
-        # 就地改写型 agent（pi）跑完后的编码守卫：GBK 等非 UTF-8 文件被转码的按原编码写回，
-        # 中文被替换成 U+FFFD 等不可恢复的还原改写前内容。排查问题时可关
-        self.ENCODING_GUARD_ENABLED: bool = os.getenv(
-            "ENCODING_GUARD_ENABLED", "1"
         ).strip().lower() not in ("0", "false", "no", "off")
         self.TEST_RUN_ENABLED: bool = os.getenv(
             "TEST_RUN_ENABLED", "1"

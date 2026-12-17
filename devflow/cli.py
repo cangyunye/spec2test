@@ -1,22 +1,21 @@
 """CLI 入口：交互式对话，演示全流程。
 
 用法：
-  devflow setup                           # 首次启动引导（检测 .env/服务 → 多选安装 → 配置 → 测试指引）
-  devflow setup --check                   # 只打印检测报告，不交互
-  devflow new                             # 新开会话（阶段一：澄清→制图）
-  devflow new                             # 新开会话（澄清→制图→检索→生成→测试→验收）
-  devflow new --from-doc requirements.docx  # 从 .docx/.txt/.md 文件读取初始需求
+  devflow new [--from-doc requirements.docx]  # 新开会话（澄清→制图→检索→生成→测试→验收）
   devflow spec requirements.md            # 一次性自动全流程：无评审·缺口AI脑补·全按推荐，导出 CSV 用例 + 全过程 MD
   devflow resume <thread_id>              # 从已有会话断点继续
   devflow list                            # 列出所有会话
   devflow export <thread_id>              # 导出结构化产物（需求 JSON + 逻辑图 JSON/Mermaid）
+  devflow check-llm                       # Agent 连通性自检
+  devflow env show|set|check              # 测试环境档案与预检
+  devflow checklist init|list|show|rm|distill  # 业务清单库管理
+  devflow cases list|rm|import            # 跨会话用例库管理
 """
 from __future__ import annotations
 
 import json
 import re
 import sqlite3
-import sys
 import uuid
 from pathlib import Path
 from typing import Any
@@ -892,8 +891,6 @@ def cases_import(
 # ═══════════════════════════════════════════════════════════════════
 
 def _interactive_loop(tid: str) -> None:
-    from langchain_core.messages import HumanMessage
-
     graph = build_graph_with_providers()
     first_round = True
 

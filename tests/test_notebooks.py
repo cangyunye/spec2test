@@ -191,3 +191,37 @@ class TestWebApi:
             assert not out["plan"].startswith("```")
             entry = c.get(f"/api/notebooks/lines/{lid}/entries/{eid}").json()["entry"]
             assert entry["plan"] == out["plan"]
+
+    def test_line_update_and_error_routes(self):
+        with TestClient(app) as c:
+            lid = c.post("/api/notebooks/lines", json={
+                "name": "初始", "description": "d1", "body": "b1",
+            }).json()["line"]["id"]
+
+            r = c.get(f"/api/notebooks/lines/{lid}")
+            assert r.status_code == 200 and r.json()["line"]["name"] == "初始"
+
+            r = c.put(f"/api/notebooks/lines/{lid}", json={
+                "name": "更新后", "description": "d2", "body": "b2",
+            })
+            assert r.status_code == 200
+            line = r.json()["line"]
+            assert line["name"] == "更新后" and line["description"] == "d2" and "b2" in line["body"]
+
+            # 非法 id / 不存在的业务线 / 不存在的条目 / 空对话消息
+            assert c.put("/api/notebooks/lines/-bad", json={"name": "x"}).status_code == 400
+            assert c.put("/api/notebooks/lines/no-such-line", json={"name": "x"}).status_code == 404
+            assert c.get("/api/notebooks/lines/no-such-line").status_code == 404
+            assert c.post(f"/api/notebooks/lines/{lid}/entries", json={
+                "title": "t", "note": "n",
+            }).status_code == 200
+            assert c.post(f"/api/notebooks/lines/{lid}/entries/no-such/chat", json={
+                "message": "hi",
+            }).status_code == 404
+            eid = c.post(f"/api/notebooks/lines/{lid}/entries", json={
+                "title": "t2", "note": "n2",
+            }).json()["entry"]["id"]
+            assert c.post(f"/api/notebooks/lines/{lid}/entries/{eid}/chat", json={
+                "message": "   ",
+            }).status_code == 400
+            assert c.delete(f"/api/notebooks/lines/{lid}").status_code == 200

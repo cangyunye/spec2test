@@ -35,6 +35,7 @@ agent-hub-py = { workspace = true }
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
+    "playwright>=1.62.0",
 ]
 
 [project.scripts]
@@ -48,6 +49,8 @@ build-backend = "setuptools.build_meta"
 include = ["devflow*"]
 
 [tool.pytest.ini_options]
+testpaths = ["tests", "packages/agent-hub-py/tests"]
 markers = [
     "live: 需要真实 LLM API Key（LLM_LIVE_TESTS=1 才执行）",
+    "playwright: 真实浏览器 UI 端到端（需 playwright + chromium，缺失时自动跳过）",
 ]

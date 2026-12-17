@@ -155,27 +155,6 @@ def _error_retry_or(
     return fallback_label
 
 
-def _state_to_err(state: GlobalState) -> DevFlowError:
-    """把 State 里的错误字段"还原"为 DevFlowError，喂给 dead_letter_record。"""
-    code = state.get("last_error_code") or "NODE.UNKNOWN"
-    msg = state.get("last_error") or f"[abort] code={code}"
-    # 死信队列里最后一条若匹配 code/msg 则复用它的 snapshot/extra
-    snapshot: dict[str, Any] = {}
-    extra: dict[str, Any] = {}
-    for dl in reversed(state.get("dead_letters") or []):
-        if isinstance(dl, dict) and dl.get("error_code") == code:
-            snapshot = dl.get("snapshot") or {}
-            extra = dl.get("extra") or {}
-            if dl.get("cause_repr"):
-                extra.setdefault("cause_repr", dl["cause_repr"])
-            break
-    # 对不可重试错误，显式写 retryable=False（避免 DEFAULT_RETRYABLE_CODES 误判）
-    retryable = bool(state.get("last_error_retryable"))
-    err = DevFlowError(code, msg, retryable=retryable, extra=extra)
-    dead_letter_record(err, state_snapshot=snapshot)
-    return err
-
-
 # ═══════════════════════════════════════════════════════════════════
 # SPEC 5.7：中止/不可重试 → 死信落盘节点
 # ═══════════════════════════════════════════════════════════════════

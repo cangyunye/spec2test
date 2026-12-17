@@ -146,7 +146,6 @@ def _indent_lines(text: Any, prefix: str = "  ") -> list[str]:
 # ═══════════════════════════════════════════════════════════════════
 
 def _progress_items(state: dict[str, Any]) -> list[tuple[bool, str, str]]:
-    req = state.get("requirement") or {}
     report = state.get("test_report") or {}
     run = report.get("run") or {}
     scripts = state.get("test_scripts") or {}
@@ -182,7 +181,6 @@ def _progress_items(state: dict[str, Any]) -> list[tuple[bool, str, str]]:
 
 
 def _risk_points(state: dict[str, Any]) -> list[str]:
-    req = state.get("requirement") or {}
     report = state.get("test_report") or {}
     run = report.get("run") or {}
     points: list[str] = []

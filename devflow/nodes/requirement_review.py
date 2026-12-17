@@ -24,7 +24,13 @@ from langchain_core.messages import AIMessage
 from langgraph.types import interrupt
 
 from ..schemas import empty_requirement, has_project_code
-from ..state import SOURCES_NEED_REVIEW, SOURCE_INFERRED, SOURCE_MOCK, SOURCE_USER, GlobalState
+from ..state import (  # noqa: F401 — SOURCE_INFERRED/SOURCE_MOCK 对外 re-export（测试/历史导入）
+    SOURCES_NEED_REVIEW,
+    SOURCE_INFERRED,
+    SOURCE_MOCK,
+    SOURCE_USER,
+    GlobalState,
+)
 
 # 需求字段展示规格：(点路径, 中文标签, 值类型)
 # 值类型给前端选控件：text 多行 / str 单行 / list 每行一项 / bool 勾选

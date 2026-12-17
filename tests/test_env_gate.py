@@ -2,7 +2,7 @@
 
 覆盖：预检自动落 state（不弹人工门禁）、预检缓存与崩溃可见、环节关闭、
 下游真正按档案办事：新建文件编码与行尾、自动化模式决定跑不跑、
-解释器与环境变量、三条设计链路与代码修改指令带上环境档案、编码守卫走通知渠道。
+解释器与环境变量、三条设计链路与代码修改指令带上环境档案、Provider 通知走独立 notices 渠道。
 """
 from __future__ import annotations
 
@@ -245,22 +245,19 @@ class TestDownstream:
         })
         assert fake.kw["env_guidance"] == ""
 
-    def test_code_gen_instruction_carries_guidance_and_guard_notices(self):
-        class GuardedEdit:
+    def test_code_gen_instruction_carries_guidance_and_provider_notices(self):
+        class NotedEdit:
             name = "fake_edit"
 
-            def __init__(self, guard):
+            def __init__(self, noted):
                 self.instruction = ""
-                self.guard = guard
+                self.noted = noted
 
             async def generate(self, project_root, instruction, **kw):
                 self.instruction = instruction
                 result = {"session_id": None, "changes": [], "lint": [], "lint_passed": True}
-                if self.guard:
-                    result["encoding_guard"] = [
-                        {"path": "cfg.ini", "kind": "reencoded", "action": "repaired",
-                         "detail": "GBK → UTF-8，已按原编码/原行尾写回"}
-                    ]
+                if self.noted:
+                    result["notes"] = ["本轮改码未触发人工确认"]
                 return result
 
         profile = testenv.normalize_profile({"encoding": "gbk", "banned_tools": ["powershell"],
@@ -270,17 +267,17 @@ class TestDownstream:
             "logic_graph": {"nodes": [{"node_id": "n-1", "label": "下单", "is_modified": True}], "edges": []},
             "notices": [{"id": "old", "level": "info", "text": "旧通知", "at": 1}],
         }
-        edit = GuardedEdit(guard=True)
+        edit = NotedEdit(noted=True)
         node = make_code_gen_node(Providers(code_search=MockCodeSearch(), graph_render=MockCodeGraphRender(),
                                             code_edit=edit, test_gen=MockTestGen()))
         out = node(state)
         assert "测试环境档案" in edit.instruction and "禁止使用 PowerShell" in edit.instruction
         assert "禁止调用工具：powershell" in edit.instruction
         notices = out["notices"]
-        assert notices[0]["id"] == "old" and "编码守卫：cfg.ini" in notices[1]["text"]
-        assert notices[1]["level"] == "warn"
-        # 没触发守卫：不动 notices 键
-        edit.guard = False
+        assert notices[0]["id"] == "old" and "未触发人工确认" in notices[1]["text"]
+        assert notices[1]["level"] == "info"
+        # 没有 Provider 备注：不动 notices 键
+        edit.noted = False
         assert "notices" not in node(state)
 
 

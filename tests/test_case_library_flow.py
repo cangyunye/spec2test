@@ -10,10 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
@@ -109,7 +108,7 @@ def client(monkeypatch, tmp_path) -> Iterator[TestClient]:
 
     ws._buses.clear()
     ws._tid_locks.clear()
-    with TestClient(app := ws.app) as c:  # with 触发 startup（tmp runs 目录为空，无续跑）
+    with TestClient(ws.app) as c:  # with 触发 startup（tmp runs 目录为空，无续跑）
         yield c
     ws._buses.clear()
     ws._tid_locks.clear()

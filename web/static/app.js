@@ -5154,14 +5154,6 @@ function resetCfgForm() {
   renderCfgChips();
 }
 
-function cfgIsCustom() {
-  if ($("fRoot").value.trim() && $("fRoot").value.trim() !== ".") return true;
-  if (tagValues($("tagModules")).length || tagValues($("tagEdges")).length || tagValues($("tagAccept")).length) return true;
-  if ($("envRepoRows") && $("envRepoRows").querySelector(".env-repo-row")) return true;
-  return Object.keys(CFG_DEFAULTS).some((id) =>
-    id !== "fRoot" && $(id) && $(id).value.trim() !== CFG_DEFAULTS[id]);
-}
-
 function cfgGroups() {
   const mods = tagValues($("tagModules"));
   const edges = tagValues($("tagEdges"));

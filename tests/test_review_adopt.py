@@ -78,7 +78,6 @@ def test_adopt_rejects_when_gate_not_pending():
 
 def test_review_without_adopt_keeps_none():
     """兜底路径：门禁手动 approve（无 adopted 字段）→ adopted_cases 保持 None。"""
-    from devflow.nodes.review import review_node
 
     tid = _mk_session()
     _park_at_review(tid)

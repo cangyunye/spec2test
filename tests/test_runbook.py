@@ -182,6 +182,81 @@ class TestDistill:
         assert "status=verified" not in p["runbook_md"]
 
 
+class TestWebEndpoints:
+    def test_distill_and_commit_routes(self, tmp_path, monkeypatch):
+        import uuid
+
+        from fastapi.testclient import TestClient
+
+        from devflow.cli import _config
+        from devflow.orchestrator import build_graph_with_providers
+        from web.server import app
+
+        lib = tmp_path / "lib"
+        scenario = lib / "payment/refund/scenario.md"
+        scenario.parent.mkdir(parents=True)
+        scenario.write_text("scenario v1", encoding="utf-8")
+        monkeypatch.setenv("DEVFLOW_CHECKLIST_ROOT", str(lib))
+
+        async def fake_invoke(system, user, **kw):
+            return {"steps": [{"section": "operation", "text": "调用退款接口", "evidence": "发起退款"}]}
+
+        monkeypatch.setattr(rbd, "invoke_json", fake_invoke)
+        tid = f"w-rb-{uuid.uuid4().hex[:8]}"
+        with TestClient(app) as c:
+            assert c.post("/api/sessions", json={"thread_id": tid, "artifacts_auto": False}).status_code == 200
+            build_graph_with_providers().update_state(_config(thread_id=tid), {
+                "requirement": {"project_context": "订单退款", "target_modules": ["refund"]},
+                "environment_id": "env1",
+                "environment_doc": "环境文档 v1",
+                "code_repos": [{"repo_id": "r1", "branch": "main", "commit": "abc123"}],
+                "test_report": {
+                    "run": {"executed": True, "passed": 1, "failed": 0},
+                    "test_cases": [{"case_id": "TC-001", "title": "退款成功",
+                                    "steps": ["发起退款", "检查状态"], "expected": "退款成功"}],
+                },
+                "adopted_cases": ["TC-001"],
+                "test_scripts": {"mode": "local_pytest", "files": ["test_generated.py"]},
+            })
+
+            # 404 / 400 分支
+            assert c.post("/api/sessions/no-such-thread/runbook/distill",
+                          json={"rel_dir": "payment/refund"}).status_code == 404
+            assert c.post(f"/api/sessions/{tid}/runbook/distill",
+                          json={"rel_dir": "../evil"}).status_code == 400
+            assert c.post("/api/sessions/no-such-thread/runbook/commit",
+                          json={"rel_dir": "payment/refund", "env_id": "env1", "runbook_md": ""}).status_code == 404
+
+            # distill → 预览不落盘 → commit 写盘
+            r = c.post(f"/api/sessions/{tid}/runbook/distill",
+                       json={"rel_dir": "payment/refund"})
+            assert r.status_code == 200, r.text
+            preview = r.json()["preview"]
+            assert preview["env_id"] == "env1" and preview["new_steps"] == 1
+            assert "调用退款接口" in preview["runbook_md"]
+            target = lib / "payment/refund" / rb.runbook_filename("env1")
+            assert not target.exists()
+
+            bad_md = preview["runbook_md"].replace("evidence='发起退款' ", "")
+            assert c.post(f"/api/sessions/{tid}/runbook/commit", json={
+                "rel_dir": "payment/refund", "env_id": "env1", "runbook_md": bad_md,
+            }).status_code == 400
+
+            ok = c.post(f"/api/sessions/{tid}/runbook/commit", json={
+                "rel_dir": "payment/refund", "env_id": "env1",
+                "runbook_md": preview["runbook_md"],
+            })
+            assert ok.status_code == 200, ok.text
+            assert target.is_file() and "调用退款接口" in target.read_text(encoding="utf-8")
+
+            # 无执行记录的会话不能蒸馏
+            tid2 = f"w-rb2-{uuid.uuid4().hex[:8]}"
+            assert c.post("/api/sessions", json={"thread_id": tid2, "artifacts_auto": False}).status_code == 200
+            assert c.post(f"/api/sessions/{tid2}/runbook/distill", json={
+                "rel_dir": "payment/refund", "env_id": "env1",
+            }).status_code == 400
+
+
 def test_existing_verified_teardown_downgraded_when_stale(tmp_path, monkeypatch):
     root = tmp_path / "lib"
     d = root / "payment/refund"

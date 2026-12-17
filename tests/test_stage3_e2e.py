@@ -8,17 +8,15 @@
 """
 from __future__ import annotations
 
-import json
 import uuid
 from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 
 from devflow.doc_reader import read_doc
-from devflow.nodes.review import review_node, route_after_review
+from devflow.nodes.review import route_after_review
 from devflow.orchestrator import build_graph_with_providers, initial_state
 from devflow.providers import (
     MockCodeEdit,
@@ -186,11 +184,6 @@ class TestReviewRouting:
 
     def test_review_node_approve(self):
         """review_node 在 approve 时写 current_stage=done。"""
-        state = {
-            "code_changes": [{"file_path": "a.py", "action": "create", "lint_passed": True}],
-            "test_report": {"run": {"passed": 5, "failed": 0, "coverage_pct": 80.0}},
-            "logic_graph": {"graph_id": "g1", "nodes": [], "edges": []},
-        }
         # review_node 用 interrupt()，无法直接调用（会暂停）
         # 这里只测 route_after_review 的逻辑
         result = route_after_review({"current_stage": "done"})

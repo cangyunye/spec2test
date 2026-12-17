@@ -100,7 +100,7 @@ def _isolate_global_state(tmp_path, monkeypatch):
 
 @pytest.fixture
 def make_git_repo(tmp_path):
-    """造一个带初始提交的临时 git 仓库（编码守卫 / 变更范围类用例共用）。
+    """造一个带初始提交的临时 git 仓库（编码回归 / 变更范围类用例共用）。
 
     隔离全局与系统 git 配置（autocrlf / safe.directory 等不干扰），无 git 时跳过。
     用法：repo = make_git_repo({"a.py": b"x = 1\n"})；

@@ -86,7 +86,7 @@ def test_distill_preview_create_then_commit(monkeypatch, tmp_path):
     assert "## 正向" in prev["checklist_md"]
     assert prev["checklist_md"].startswith("---")  # 带溯源 frontmatter
 
-    res = commit_checklist(tid, DistillCommit(
+    commit_checklist(tid, DistillCommit(
         rel_dir=prev["rel_dir"], scenario_md=prev["scenario_md"], checklist_md=prev["checklist_md"],
     ))
     lib = tmp_path / "lib"

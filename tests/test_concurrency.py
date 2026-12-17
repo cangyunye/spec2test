@@ -201,7 +201,6 @@ def test_checkpoint_shared_saver_wal_and_concurrent_writes():
 
 @pytest.mark.asyncio
 async def test_web_run_graph_binds_task_scope(monkeypatch):
-    from devflow.artifacts_docs import sync_artifacts
     import web.server as ws
 
     seen: list[Any] = []
