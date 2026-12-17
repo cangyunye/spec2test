@@ -44,6 +44,9 @@ const ENV_LIB = { environments: [], repos: [] };
 const NB = { lines: [], root: "", lineId: "", entryId: null, detail: null, lineDraft: null, newEntryOpen: false };
 const NB_CHANGE_TYPES = { new: "新增", change: "变更", fix: "修复", decision: "决策" };
 
+/* 居中纸面选择窗口（业务类型 / 需求记事本复用；可扩展其他选择器） */
+const PICKER = { options: [], current: [], currentValue: "", onPick: null, emptyText: "", query: "" };
+
 /* 是否提供项目代码：true=代码模式（检索/生成）；false=仅需求模式（直接出端到端用例） */
 function reqNoCode(req) {
   req = req || {};
@@ -2115,7 +2118,8 @@ async function openEnvPage() {
 async function openNotebookPage() {
   leaveTaskSurface();
   setView("notebook");
-  NB.entryId = null; NB.detail = null; NB.newEntryOpen = false; NB.lineDraft = null;
+  NB.entryId = null; NB.detail = null; NB.newEntryOpen = false;
+  closeNbLineForm();
   await loadNotebooks();
 }
 
@@ -2152,7 +2156,6 @@ function currentNbLine() {
 function renderNotebookPage() {
   if (!$("nbMain") || !$("nbLineList")) return;
   renderNbLineList();
-  renderNbLineForm();
   if (NB.entryId && NB.detail) renderNbEntry();
   else renderNbTimeline();
 }
@@ -2179,41 +2182,72 @@ function renderNbLineList() {
   });
 }
 
+function openNbLineForm(draft) {
+  NB.lineDraft = draft;
+  if ($("nbLineModalTitle")) $("nbLineModalTitle").textContent = draft.id ? "编辑业务线" : "新建业务线";
+  $("nbLineModal").classList.remove("hidden");
+  renderNbLineForm();
+}
+
+function closeNbLineForm() {
+  NB.lineDraft = null;
+  if ($("nbLineModal")) $("nbLineModal").classList.add("hidden");
+  if ($("nbLineForm")) $("nbLineForm").innerHTML = "";
+}
+
 function renderNbLineForm() {
   const box = $("nbLineForm");
   if (!box) return;
   box.innerHTML = "";
   const d = NB.lineDraft;
   if (!d) return;
-  const nameIn = Object.assign(h("input", "dl-input"), { placeholder: "业务线名称（必填）", value: d.name || "" });
+  const field = (labelText, el, hint) => {
+    const wrap = h("div", "nb-line-field");
+    wrap.appendChild(h("label", null, labelText + (hint ? ` · ${hint}` : "")));
+    wrap.appendChild(el);
+    return wrap;
+  };
+  const nameIn = Object.assign(h("input", "dl-input"), { placeholder: "如：支付业务线", value: d.name || "" });
   nameIn.oninput = () => { d.name = nameIn.value; };
   const descIn = Object.assign(h("input", "dl-input"), { placeholder: "一句话说明（可选）", value: d.description || "" });
   descIn.oninput = () => { d.description = descIn.value; };
   const bodyTa = Object.assign(h("textarea", "dl-input"), {
-    rows: 4, placeholder: "业务背景 / 长期约束（可选，Markdown 或自然语言）", value: d.body || "",
+    rows: 12, placeholder: "业务背景 / 长期约束（可选）：自然语言或 Markdown 均可，会显示在时间线上方作为该业务线的背景",
+    value: d.body || "",
   });
   bodyTa.oninput = () => { d.body = bodyTa.value; };
-  const actions = h("div", "nb-actions");
-  actions.appendChild(miniBtn("保存", async () => {
-    if (!d.name.trim()) { toast("请填写业务线名称", ""); return; }
-    try {
-      const payload = { name: d.name.trim(), description: d.description.trim(), body: d.body };
-      const r = d.id
-        ? await api(`/api/notebooks/lines/${encodeURIComponent(d.id)}`, {
-            method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-          })
-        : await api("/api/notebooks/lines", {
-            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-          });
-      NB.lineDraft = null;
-      NB.lineId = r.line.id;
-      NB.entryId = null; NB.detail = null;
-      toast("业务线已保存", r.line.name || r.line.id);
-      await loadNotebooks();
-    } catch (err) { toast("保存失败", err.message, "err"); }
-  }));
-  actions.appendChild(miniBtn("取消", () => { NB.lineDraft = null; renderNbLineForm(); }));
-  box.append(nameIn, descIn, bodyTa, actions);
+  box.append(
+    field("业务线名称（必填）", nameIn),
+    field("一句话说明（可选）", descIn),
+    field("背景与长期约束（可选）", bodyTa, "自然语言或 Markdown 均可"),
+  );
+  nameIn.focus();
+}
+
+async function nbSaveLineDraft() {
+  const d = NB.lineDraft;
+  if (!d) return;
+  if (!d.name.trim()) { toast("请填写业务线名称", ""); return; }
+  const btn = $("btnNbLineSave");
+  if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
+  try {
+    const payload = { name: d.name.trim(), description: d.description.trim(), body: d.body };
+    const r = d.id
+      ? await api(`/api/notebooks/lines/${encodeURIComponent(d.id)}`, {
+          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+        })
+      : await api("/api/notebooks/lines", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+        });
+    closeNbLineForm();
+    NB.lineId = r.line.id;
+    NB.entryId = null; NB.detail = null;
+    toast("业务线已保存", r.line.name || r.line.id);
+    await loadNotebooks();
+  } catch (err) { toast("保存失败", err.message, "err"); }
+  finally {
+    if (btn) { btn.disabled = false; btn.textContent = "保存业务线"; }
+  }
 }
 
 function renderNbTimeline() {
@@ -2230,10 +2264,9 @@ function renderNbTimeline() {
   head.appendChild(miniBtn("编辑", async () => {
     try {
       const r = await api(`/api/notebooks/lines/${encodeURIComponent(line.id)}`);
-      NB.lineDraft = {
+      openNbLineForm({
         id: r.line.id, name: r.line.name || "", description: r.line.description || "", body: r.line.body || "",
-      };
-      renderNbLineForm();
+      });
     } catch (err) { toast("读取失败", err.message, "err"); }
   }, "编辑业务线信息与背景"));
   head.appendChild(miniBtn("删除", async () => {
@@ -2436,7 +2469,7 @@ function renderNbEntry() {
   const noteTitle = h("div", "nb-sec-title", "原始笔记");
   noteTitle.appendChild(h("span", "nb-hint", "预先手写的 Markdown 或自然语言；需求已清晰可直接用它开新会话"));
   const noteTa = Object.assign(h("textarea", "nb-textarea"), {
-    rows: 10, value: e.note || "", placeholder: "写下需求背景、现状、期望、边界……自然语言即可",
+    rows: 14, value: e.note || "", placeholder: "写下需求背景、现状、期望、边界……自然语言即可",
   });
   const noteActions = h("div", "nb-actions");
   noteActions.appendChild(miniBtn("保存条目", async () => {
@@ -2454,7 +2487,7 @@ function renderNbEntry() {
   chatTitle.appendChild(h("span", "nb-hint", "需求模糊时和助手对话，一次追问一个缺口；文档已清楚可跳过"));
   const chatList = h("div", "nb-chat-list"); chatList.id = "nbChatList";
   const chatInput = Object.assign(h("textarea", "nb-textarea"), {
-    id: "nbChatInput", rows: 2, placeholder: "描述你的想法或回答助手的问题（Enter 发送，Shift+Enter 换行）",
+    id: "nbChatInput", rows: 3, placeholder: "描述你的想法或回答助手的问题（Enter 发送，Shift+Enter 换行）",
   });
   const chatActions = h("div", "nb-actions");
   const chatBtn = miniBtn("发送", nbSendChat);
@@ -2470,7 +2503,7 @@ function renderNbEntry() {
   const planTitle = h("div", "nb-sec-title", "需求方案（可选）");
   planTitle.appendChild(h("span", "nb-hint", "可由「生成方案」产出或手写；选入新会话时优先注入方案，没有方案则注入原始笔记"));
   const planTa = Object.assign(h("textarea", "nb-textarea"), {
-    id: "nbPlan", rows: 12, value: e.plan || "",
+    id: "nbPlan", rows: 18, value: e.plan || "",
     placeholder: "## 背景与目标\n## 范围与非目标\n## 需求变更\n## 验收标准\n## 约束与风险\n## 实施任务",
   });
   const planHint = h("div", "nb-hint"); planHint.id = "nbPlanHint";
@@ -4986,6 +5019,7 @@ async function loadBusinessOptions() {
     sel.appendChild(new Option(cur, cur));
   }
   sel.value = cur;
+  syncNewTaskPickers();
 }
 
 function renderNotebookOptions(lines) {
@@ -5007,6 +5041,7 @@ function renderNotebookOptions(lines) {
   });
   if (cur && ![...sel.options].some((o) => o.value === cur)) sel.appendChild(new Option(cur, cur));
   sel.value = cur;
+  syncNewTaskPickers();
 }
 
 async function loadNotebookOptions() {
@@ -5034,6 +5069,203 @@ async function applyNotebookSelection() {
     autoresize(); updateComposer();
     toast("已载入需求记事本", `${e.title || entryId} · ${String(e.plan || "").trim() ? "方案" : "原始笔记"}已填入输入框，可编辑后回车开始`);
   } catch (err) { toast("载入失败", err.message, "err"); }
+}
+
+/* ── 新建任务选择器：触发按钮同步 + 居中纸面搜索弹窗 ── */
+
+function syncNewTaskPickers() {
+  const setCard = (btnId, selId, fallback) => {
+    const btn = $(btnId), sel = $(selId);
+    if (!btn || !sel) return;
+    const opt = sel.selectedOptions && sel.selectedOptions[0];
+    const text = opt ? opt.textContent.trim() : fallback;
+    const valEl = btn.querySelector(".nts-card-v");
+    if (valEl) valEl.textContent = text;
+    btn.classList.toggle("set", !!sel.value);
+    btn.title = `${text} · 点击选择（支持搜索）`;
+  };
+  setCard("btnPickEnvironment", "fEnvironment", "不选择（沿用下方本地执行档案）");
+  setCard("btnPickBusiness", "fBusiness", "自动判断（AI 按需求路由清单）");
+  setCard("btnPickNotebook", "fNotebook", "不使用");
+}
+
+function openPicker(cfg) {
+  PICKER.options = cfg.options || [];
+  PICKER.current = PICKER.options;
+  PICKER.currentValue = cfg.current || "";
+  PICKER.onPick = cfg.onPick || null;
+  PICKER.emptyText = cfg.emptyText || "没有匹配项";
+  PICKER.query = "";
+  $("pickerTag").textContent = cfg.tag || "PICKER";
+  $("pickerTitle").textContent = cfg.title || "选择";
+  $("pickerSub").textContent = cfg.sub || "";
+  $("pickerHint").textContent = cfg.hint || "输入关键词筛选 · 点击选中 · Enter 选第一项 · Esc 关闭";
+  const search = $("pickerSearch");
+  search.value = "";
+  search.placeholder = cfg.placeholder || "搜索…";
+  $("pickerModal").classList.remove("hidden");
+  renderPickerList();
+  setTimeout(() => search.focus(), 0);
+}
+
+function closePicker() {
+  if ($("pickerModal")) $("pickerModal").classList.add("hidden");
+  PICKER.onPick = null;
+}
+
+function renderPickerList() {
+  const list = $("pickerList");
+  if (!list) return;
+  list.innerHTML = "";
+  const q = PICKER.query.trim().toLowerCase();
+  const filtered = PICKER.options.filter((o) => {
+    if (!q) return true;
+    return [o.label, o.group, o.meta, o.preview, o.value]
+      .filter(Boolean).join("\n").toLowerCase().includes(q);
+  });
+  PICKER.current = filtered;
+  if (!filtered.length) {
+    list.appendChild(h("div", "picker-empty", PICKER.emptyText));
+    return;
+  }
+  let lastGroup = null;
+  filtered.forEach((opt) => {
+    if (opt.group && opt.group !== lastGroup) list.appendChild(h("div", "picker-group", opt.group));
+    lastGroup = opt.group || lastGroup;
+    const btn = h("button", "picker-item"
+      + (opt.value === PICKER.currentValue ? " active" : "")
+      + (opt.disabled ? " disabled" : ""));
+    btn.type = "button";
+    btn.disabled = !!opt.disabled;
+    const main = h("div", "picker-item-main");
+    const top = h("div", "picker-item-top");
+    top.appendChild(h("span", "picker-item-label", opt.label || opt.value || "（空）"));
+    if (opt.badge) top.appendChild(h("span", "nb-badge", opt.badge));
+    if (opt.value === PICKER.currentValue) top.appendChild(h("span", "nb-badge", "当前"));
+    main.appendChild(top);
+    if (opt.meta) main.appendChild(h("div", "picker-item-meta", opt.meta));
+    if (opt.preview) main.appendChild(h("div", "picker-item-preview", opt.preview));
+    btn.appendChild(main);
+    if (opt.disabled) btn.appendChild(h("span", "picker-item-meta", "不可用"));
+    btn.onclick = () => pickPickerOption(opt);
+    list.appendChild(btn);
+  });
+}
+
+function pickPickerOption(opt) {
+  if (!opt || opt.disabled) return;
+  const fn = PICKER.onPick;
+  closePicker();
+  if (fn) fn(opt.value, opt);
+}
+
+function pickFirstPickerOption() {
+  const first = (PICKER.current || []).find((o) => !o.disabled);
+  if (first) pickPickerOption(first);
+}
+
+async function openEnvironmentPicker() {
+  const sel = $("fEnvironment");
+  if (!sel) return;
+  await loadEnvRepoOptions();
+  const opts = [{
+    value: "",
+    label: "不选择",
+    group: "默认",
+    badge: "默认",
+    meta: "沿用下方本地执行档案（可在 ⚙ 运行配置 中填写）",
+  }];
+  (ENV_LIB.environments || []).forEach((e) => {
+    const tags = [e.kind, ...(e.platforms || []), ...(e.services || []), ...(e.apps || [])]
+      .filter(Boolean).join(" / ");
+    opts.push({
+      value: e.id,
+      label: e.name || e.id,
+      group: "部署环境",
+      badge: e.kind || "",
+      meta: [e.id, tags].filter(Boolean).join(" · "),
+    });
+  });
+  if (sel.value && !(ENV_LIB.environments || []).some((e) => e.id === sel.value)) {
+    opts.push({ value: sel.value, label: sel.value, group: "部署环境", meta: "已删除/不存在" });
+  }
+  openPicker({
+    tag: "ENVIRONMENT",
+    title: "选择部署环境",
+    sub: "全局环境文档库中的部署环境（在顶栏「🌐 环境」中管理）",
+    placeholder: "搜索部署环境（名称 / id / 平台 / 服务）…",
+    current: sel.value,
+    options: opts,
+    emptyText: "没有匹配的部署环境",
+    onPick: (value) => {
+      sel.value = value;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      renderCfgChips();
+    },
+  });
+}
+
+function openBusinessPicker() {
+  const sel = $("fBusiness");
+  if (!sel) return;
+  const opts = [...sel.options].map((o) => {
+    const raw = o.textContent.trim();
+    return {
+      value: o.value,
+      label: raw.replace(/^↳\s*/, ""),
+      disabled: o.disabled,
+      badge: o.value === "" ? "默认" : "",
+    };
+  });
+  openPicker({
+    tag: "BUSINESS",
+    title: "选择业务类型",
+    sub: "从清单库选业务类型加载检查清单；不选则由 AI 按需求自动判断",
+    placeholder: "搜索业务类型（rel_dir / 名称）…",
+    current: sel.value,
+    options: opts,
+    emptyText: "没有匹配的业务类型",
+    onPick: (value) => {
+      sel.value = value;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      renderCfgChips();
+    },
+  });
+}
+
+async function openNotebookPicker() {
+  const sel = $("fNotebook");
+  if (!sel) return;
+  await loadNotebookOptions();
+  const opts = [{ value: "", label: "不使用", group: "默认", badge: "默认" }];
+  (NB.lines || []).forEach((line) => {
+    (line.entries || []).filter((e) => e.has_plan || e.has_note).forEach((e) => {
+      opts.push({
+        value: `${line.id}/${e.id}`,
+        label: e.title || e.id,
+        group: line.name || line.id,
+        badge: e.has_plan ? "方案" : "笔记",
+        meta: [fmtShortTime(e.created_at), NB_CHANGE_TYPES[e.change_type] || e.change_type].filter(Boolean).join(" · "),
+        preview: e.preview || "",
+      });
+    });
+  });
+  const hasEntries = opts.length > 1;
+  openPicker({
+    tag: "NOTEBOOK",
+    title: "选择需求记事本条目",
+    sub: "选中有方案注入方案，否则注入原始笔记；选中后填入输入框可编辑",
+    placeholder: "搜索业务线 / 条目标题 / 笔记内容…",
+    current: sel.value,
+    options: opts,
+    emptyText: hasEntries ? "没有匹配的需求条目" : "还没有可用的需求条目（先到需求记事本创建）",
+    hint: hasEntries ? "点击选中即填入输入框 · Enter 选第一项 · Esc 关闭" : "可先到左侧「需求记事本」新建业务线与条目",
+    onPick: (value) => {
+      sel.value = value;
+      if (value) applyNotebookSelection();
+      else renderCfgChips();
+    },
+  });
 }
 
 /* 测试环境档案（可选）→ --set-env 同款 key=value 列表；禁止事项里提到 PowerShell
@@ -5207,6 +5439,7 @@ function cfgGroups() {
 
 function renderCfgChips() {
   const box = $("cfgChips");
+  syncNewTaskPickers();
   box.innerHTML = "";
   const groups = cfgGroups();
   $("btnCfg").classList.toggle("on", groups.length > 0);
@@ -5410,11 +5643,10 @@ function boot() {
   $("navAssets").onclick = () => openAssetsPage(S.lib.tab === "cases" ? "cases" : "checklist");
   $("navNotebook").onclick = openNotebookPage;
   $("navEnv").onclick = openEnvPage;
-  $("nbNewLine").onclick = () => {
-    NB.lineDraft = { id: "", name: "", description: "", body: "" };
-    NB.entryId = null; NB.detail = null;
-    renderNotebookPage();
-  };
+  $("nbNewLine").onclick = () => openNbLineForm({ id: "", name: "", description: "", body: "" });
+  $("btnNbLineCancel").onclick = closeNbLineForm;
+  $("btnNbLineSave").onclick = nbSaveLineDraft;
+  $("nbLineModal").addEventListener("click", (e) => { if (e.target === $("nbLineModal")) closeNbLineForm(); });
   $("wbAllTasks").onclick = showTasksPage;
   $("wbNewTask").onclick = () => { newSession(); closeSidebar(); };
   $("tasksNewTask").onclick = () => { newSession(); closeSidebar(); };
@@ -5444,6 +5676,16 @@ function boot() {
   ["fEnvironment", "fBusiness"].forEach((id) =>
     $(id).addEventListener("change", renderCfgChips));
   if ($("fNotebook")) $("fNotebook").addEventListener("change", applyNotebookSelection);
+  if ($("btnPickEnvironment")) $("btnPickEnvironment").onclick = openEnvironmentPicker;
+  if ($("btnPickBusiness")) $("btnPickBusiness").onclick = openBusinessPicker;
+  if ($("btnPickNotebook")) $("btnPickNotebook").onclick = openNotebookPicker;
+  $("pickerClose").onclick = closePicker;
+  $("pickerModal").addEventListener("click", (e) => { if (e.target === $("pickerModal")) closePicker(); });
+  $("pickerModal").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); closePicker(); } });
+  $("pickerSearch").addEventListener("input", () => { PICKER.query = $("pickerSearch").value; renderPickerList(); });
+  $("pickerSearch").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); pickFirstPickerOption(); }
+  });
 
   // 文档导入：按钮 + 拖到输入框
   $("btnDoc").onclick = () => $("fileDoc").click();

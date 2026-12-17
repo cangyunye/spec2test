@@ -66,6 +66,17 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 app = FastAPI(title="DevFlow Web Shell", docs_url=None, redoc_url=None)
 
+
+@app.middleware("http")
+async def no_cache_web_shell(request, call_next):
+    """本地 Web Shell 静态壳不缓存：避免 index.html 与 app.js 版本错配致按钮无响应。"""
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 # per-thread 流锁：同一会话串行推进，避免并发 stream 写同一 checkpoint
 _tid_locks: dict[str, asyncio.Lock] = {}
 

@@ -11,7 +11,7 @@
     document.documentElement.dataset.theme = t;
   })();
 </script>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=4">
 <script src="/static/vendor/mermaid.min.js"></script>
 </head>
 <body>
@@ -163,7 +163,6 @@
               <b>业务线</b>
               <button id="nbNewLine" class="mini-btn" type="button" title="新建业务线">＋ 新建</button>
             </div>
-            <div id="nbLineForm"></div>
             <div id="nbLineList" class="nb-line-list"></div>
           </aside>
           <div id="nbMain" class="nb-main"></div>
@@ -184,25 +183,39 @@
       <footer class="composer" id="composer">
         <div id="cfgChips" class="cfg-chips hidden"></div>
         <div id="newTaskSetup" class="newtask-setup">
-          <div class="nts-field">
-            <label for="fEnvironment">部署环境</label>
-            <select id="fEnvironment" title="全局环境文档库中的部署环境（在顶栏「🌐 环境」中管理）">
-              <option value="">不选择（沿用下方本地执行档案）</option>
-            </select>
+          <div class="nts-label">
+            <b>新建任务</b>
+            <span>前置选择 · 仅创建时生效</span>
           </div>
-          <div class="nts-field">
-            <label for="fBusiness">业务类型</label>
-            <select id="fBusiness" title="从清单库选择业务类型，直接加载其检查清单指导用例设计；不选则由 AI 按需求自动判断">
-              <option value="">自动判断（AI 按需求路由清单）</option>
-            </select>
+          <div class="nts-cards">
+            <div class="nts-field">
+              <select id="fEnvironment" class="hidden" title="全局环境文档库中的部署环境（在顶栏「🌐 环境」中管理）">
+                <option value="">不选择（沿用下方本地执行档案）</option>
+              </select>
+              <button id="btnPickEnvironment" class="nts-card" type="button" title="选择部署环境（支持搜索）">
+                <span class="nts-card-k">部署环境</span>
+                <span class="nts-card-v">不选择（沿用下方本地执行档案）</span>
+              </button>
+            </div>
+            <div class="nts-field">
+              <select id="fBusiness" class="hidden" title="从清单库选择业务类型，直接加载其检查清单指导用例设计；不选则由 AI 按需求自动判断">
+                <option value="">自动判断（AI 按需求路由清单）</option>
+              </select>
+              <button id="btnPickBusiness" class="nts-card" type="button" title="选择业务类型（支持搜索）">
+                <span class="nts-card-k">业务类型</span>
+                <span class="nts-card-v">自动判断（AI 按需求路由清单）</span>
+              </button>
+            </div>
+            <div class="nts-field">
+              <select id="fNotebook" class="hidden" title="选择需求记事本条目：有方案注入方案，否则注入原始笔记；选中后会填入输入框，可编辑后发送">
+                <option value="">不使用</option>
+              </select>
+              <button id="btnPickNotebook" class="nts-card" type="button" title="选择需求记事本条目（支持搜索）">
+                <span class="nts-card-k">需求记事本</span>
+                <span class="nts-card-v">不使用</span>
+              </button>
+            </div>
           </div>
-          <div class="nts-field">
-            <label for="fNotebook">需求记事本</label>
-            <select id="fNotebook" title="选择需求记事本条目：有方案注入方案，否则注入原始笔记；选中后会填入输入框，可编辑后发送">
-              <option value="">不使用</option>
-            </select>
-          </div>
-          <span id="newTaskSetupHint" class="nts-hint">新建任务前置选择 · 仅创建时生效</span>
         </div>
         <div class="composer-meta">
           <span id="composerHint">输入需求，回车开始</span>
@@ -605,8 +618,48 @@
   </div>
 </div>
 
+<!-- ── 需求记事本 · 业务线编辑模态（宽表单，避免挤在左侧栏） ── -->
+<div id="nbLineModal" class="gate-overlay hidden" role="dialog" aria-modal="true">
+  <div class="gate-panel nb-line-panel">
+    <header class="gate-head">
+      <span class="gate-tag mono">NOTEBOOK · 业务线</span>
+      <div class="gate-head-text">
+        <h3 id="nbLineModalTitle">新建业务线</h3>
+        <p class="mono">名称 / 一句话说明 / 背景与长期约束（Markdown 或自然语言均可）</p>
+      </div>
+    </header>
+    <div class="gate-body" id="nbLineForm"></div>
+    <footer class="gate-foot">
+      <span class="spacer"></span>
+      <button id="btnNbLineCancel" class="btn ghost" type="button">取消</button>
+      <button id="btnNbLineSave" class="btn primary" type="button">保存业务线</button>
+    </footer>
+  </div>
+</div>
+
+<!-- ── 居中纸面选择窗口（新建任务：业务类型 / 需求记事本，支持搜索，可扩展其他选择项） ── -->
+<div id="pickerModal" class="gate-overlay hidden" role="dialog" aria-modal="true">
+  <div class="gate-panel picker-panel">
+    <header class="gate-head">
+      <span id="pickerTag" class="gate-tag mono">PICKER</span>
+      <div class="gate-head-text">
+        <h3 id="pickerTitle">选择</h3>
+        <p id="pickerSub" class="mono"></p>
+      </div>
+      <button id="pickerClose" class="icon-btn picker-close" type="button" title="关闭（Esc）" aria-label="关闭">×</button>
+    </header>
+    <div class="picker-search-wrap">
+      <input id="pickerSearch" class="picker-search" placeholder="搜索…" spellcheck="false" autocomplete="off">
+    </div>
+    <div id="pickerList" class="picker-list" role="listbox"></div>
+    <footer class="picker-foot">
+      <span id="pickerHint" class="nb-hint"></span>
+    </footer>
+  </div>
+</div>
+
 <div id="toasts" class="toasts"></div>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=4"></script>
 </body>
 </html>
