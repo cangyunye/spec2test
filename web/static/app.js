@@ -45,7 +45,7 @@ const S = {
 };
 
 /* 全局环境文档库 + 代码仓库库（配置弹层 / 右侧「环境/代码源」页签共用） */
-const ENV_LIB = { environments: [], repos: [] };
+const ENV_LIB = { environments: [], repos: [], tab: "environment", envRoot: "", reposRoot: "" };
 
 /* 需求记事本：业务线 → 时间线 → 条目详情（笔记 / 可选拷问对话 / 可选方案） */
 const NB = { lines: [], root: "", lineId: "", entryId: null, detail: null, lineDraft: null, newEntryOpen: false };
@@ -2121,6 +2121,7 @@ async function openEnvPage() {
   $("assetBody").innerHTML = "";
   setView("env");
   setLibTab("environment");
+  ENV_LIB.tab = "environment";
   await loadEnvManager();
 }
 
@@ -2787,7 +2788,10 @@ async function loadEnvManager() {
     ]);
     ENV_LIB.environments = envRes.environments || [];
     ENV_LIB.repos = repoRes.repos || [];
-    libRootTextEl().textContent = `环境库：${envRes.root || "—"} · 仓库库：${repoRes.root || "—"}`;
+    ENV_LIB.envRoot = envRes.root || "";
+    ENV_LIB.reposRoot = repoRes.root || "";
+    if (libBodyEl() === $("envBody")) updateEnvRootText();
+    else libRootTextEl().textContent = `环境库：${ENV_LIB.envRoot || "—"} · 仓库库：${ENV_LIB.reposRoot || "—"}`;
     renderEnvManager();
     restoreEnvForm(body, draft);
     loadEnvRepoOptions();
@@ -2798,10 +2802,30 @@ async function loadEnvManager() {
   }
 }
 
+function updateEnvRootText() {
+  const el = $("envRoot");
+  if (!el) return;
+  el.textContent = ENV_LIB.tab === "repos"
+    ? `仓库库：${ENV_LIB.reposRoot || "—"}`
+    : `环境库：${ENV_LIB.envRoot || "—"}`;
+}
+
+function setEnvTab(tab) {
+  ENV_LIB.tab = tab === "repos" ? "repos" : "environment";
+  $("envTabEnvironment").classList.toggle("active", ENV_LIB.tab === "environment");
+  $("envTabRepos").classList.toggle("active", ENV_LIB.tab === "repos");
+  const body = $("envBody");
+  if (body) {
+    body.querySelectorAll(".envmg-env").forEach((el) => el.classList.toggle("hidden", ENV_LIB.tab !== "environment"));
+    body.querySelectorAll(".envmg-repo").forEach((el) => el.classList.toggle("hidden", ENV_LIB.tab !== "repos"));
+  }
+  updateEnvRootText();
+}
+
 function renderEnvManager() {
   const body = libBodyEl();
   body.innerHTML = "";
-  const wrap = h("div", "envmg");
+  const wrap = h("div", "envmg envmg-env");
 
   // 部署环境文档
   wrap.appendChild(h("h4", "envmg-title", "部署环境文档（全局）"));
@@ -2926,8 +2950,9 @@ function renderEnvManager() {
   wrap.appendChild(envForm);
 
   // 代码仓库
-  wrap.appendChild(h("h2", "envmg-title", "代码仓库配置（独立全局库）"));
-  wrap.appendChild(h("p", "cl-hint", "仓库只描述名称、本地路径 / Git 地址与应用别名；不绑定环境、不写死分支。分支在需求/会话选择仓库时由用户显式指定。"));
+  const repoWrap = h("div", "envmg envmg-repo");
+  repoWrap.appendChild(h("h2", "envmg-title", "代码仓库配置（独立全局库）"));
+  repoWrap.appendChild(h("p", "cl-hint", "仓库只描述名称、本地路径 / Git 地址与应用别名；不绑定环境、不写死分支。分支在需求/会话选择仓库时由用户显式指定。"));
   const repoList = h("div", "envmg-list");
   if (!ENV_LIB.repos.length) repoList.appendChild(h("div", "cl-empty", "还没有代码仓库配置。"));
   ENV_LIB.repos.forEach((r) => {
@@ -2958,7 +2983,7 @@ function renderEnvManager() {
     }));
     repoList.appendChild(row);
   });
-  wrap.appendChild(repoList);
+  repoWrap.appendChild(repoList);
   const repoForm = h("div", "dl-form envmg-form");
   const repoRow = h("div", "field-row");
   const f = (label, id, placeholder, cls) => {
@@ -3007,9 +3032,11 @@ function renderEnvManager() {
   }, "保存到全局代码仓库库"));
   repoForm.appendChild(repoActions);
   repoForm.appendChild(Object.assign(h("span", "cl-hint"), { id: "repoEditHint" }));
-  wrap.appendChild(repoForm);
+  repoWrap.appendChild(repoForm);
 
   body.appendChild(wrap);
+  body.appendChild(repoWrap);
+  if (body === $("envBody")) setEnvTab(ENV_LIB.tab);
 }
 
 /* 入库提示「查看」直达：按会话库根打开抽屉并定位闪烁到新业务行 */
@@ -6159,6 +6186,8 @@ function boot() {
   // 测试资产页（一级页面）
   $("assetTabChecklist").onclick = async () => { setLibTab("checklist"); await loadLibraryDrawer(); };
   $("assetTabCases").onclick = async () => { setLibTab("cases"); await loadCaseLibrary(); };
+  $("envTabEnvironment").onclick = () => setEnvTab("environment");
+  $("envTabRepos").onclick = () => setEnvTab("repos");
   $("assetBtnCaseImport").onclick = () => $("libCaseImportFile").click();
   $("assetBtnCaseExtract").onclick = openCaseExtract;
   $("assetBtnCaseDistill").onclick = distillSelectedFromLibrary;

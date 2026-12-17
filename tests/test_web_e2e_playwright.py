@@ -208,6 +208,7 @@ def test_environment_and_repo_management_ui(page, live_server):
     expect(page.locator("#envBody")).to_contain_text("订单测试环境 E2E")
     expect(page.locator("#envBody")).to_contain_text("qa-e2e")
 
+    page.click("#envTabRepos")
     page.fill("#repoEditId", "order-web-e2e")
     page.fill("#repoEditName", "订单前端 E2E")
     page.fill("#repoEditGit", "https://example.com/order-web.git")
