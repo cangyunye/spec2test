@@ -5838,7 +5838,6 @@ function boot() {
   $("btnNbLineCancel").onclick = closeNbLineForm;
   $("btnNbLineSave").onclick = nbSaveLineDraft;
   $("nbLineModal").addEventListener("click", (e) => { if (e.target === $("nbLineModal")) closeNbLineForm(); });
-  $("wbAllTasks").onclick = showTasksPage;
   $("wbNewTask").onclick = () => { newSession(); closeSidebar(); };
   $("tasksNewTask").onclick = () => { newSession(); closeSidebar(); };
   $("taskSearch").addEventListener("input", () => {
