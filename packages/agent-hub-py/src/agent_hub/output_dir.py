@@ -2,10 +2,43 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import re
+import time
+from contextlib import contextmanager
 from pathlib import Path
+
+try:
+    import fcntl
+
+    msvcrt = None
+except ImportError:  # Windows has no fcntl; lock a byte via msvcrt instead
+    fcntl = None
+    import msvcrt
+
+
+@contextmanager
+def _exclusive_lock(lock):
+    if fcntl is not None:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        return
+    # LK_LOCK gives up after ~10s, so poll LK_NBLCK to keep real blocking semantics.
+    lock.seek(0)
+    while True:
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            break
+        except OSError:
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 _UNSAFE = re.compile(r"[^\w\u4e00-\u9fff.-]+", re.UNICODE)
 _SEQ = re.compile(r"^(\d{3,})-(.+)$")
@@ -49,8 +82,7 @@ def allocate_output_dir(
 
     lock_path = base / ".alloc.lock"
     with open(lock_path, "a+", encoding="utf-8") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
+        with _exclusive_lock(lock):
             seq = _last_sequence(base) + 1
             while True:
                 target = base / f"{seq:03d}-{slug}"
@@ -61,8 +93,6 @@ def allocate_output_dir(
                     seq += 1
             for sub in subdirs:
                 (target / sub).mkdir(exist_ok=True)
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
     return target
 
 

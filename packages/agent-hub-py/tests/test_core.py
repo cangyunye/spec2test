@@ -132,6 +132,30 @@ def test_output_dir_concurrent_allocation(tmp_path):
     assert sorted(int(n.split("-")[0]) for n in names) == list(range(1, 13))
 
 
+def test_output_dir_windows_lock_branch(tmp_path, monkeypatch):
+    from agent_hub import output_dir
+
+    calls: list[tuple[int, int]] = []
+    attempts = {"n": 0}
+
+    class FakeMsvcrt:
+        LK_NBLCK = 1
+        LK_UNLCK = 2
+
+        def locking(self, fd, mode, n):
+            if mode == self.LK_NBLCK and attempts["n"] == 0:
+                attempts["n"] += 1
+                raise OSError("busy")
+            calls.append((mode, n))
+
+    monkeypatch.setattr(output_dir, "fcntl", None)
+    monkeypatch.setattr(output_dir, "msvcrt", FakeMsvcrt())
+    monkeypatch.setattr(output_dir.time, "sleep", lambda _: None)
+    out = output_dir.allocate_output_dir(tmp_path / "output", "win req")
+    assert out.name == "001-win-req"
+    assert calls == [(1, 1), (2, 1)]
+
+
 # -- sessions ---------------------------------------------------------
 def test_turn_is_serialized(tmp_path):
     broker = InteractionBroker()
