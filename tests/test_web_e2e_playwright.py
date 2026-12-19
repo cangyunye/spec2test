@@ -165,7 +165,7 @@ def test_boot_navigation_theme_and_empty_task(page, live_server):
 
     expect(page.locator("#navWorkbench")).to_contain_text("工作台")
     expect(page.locator("#navTasks")).to_contain_text("任务")
-    expect(page.locator("#navAssets")).to_contain_text("测试资产")
+    expect(page.locator("#navAssets")).to_contain_text("清单与用例")
     expect(page.locator("#navNotebook")).to_contain_text("需求记事本")
     expect(page.locator("#navEnv")).to_contain_text("环境与代码源")
 

@@ -996,7 +996,7 @@ async function submitAdoptReview() {
   if (!S.tid || !S.report) return;
   const adopted = (S.report.test_cases || [])
     .map((c) => c.case_id).filter((id) => id && S.adoptSel.has(id));
-  if (!adopted.length) { toast("请先勾选要采纳的用例", "采纳即评审通过；要整体驳回请用终审门禁的「驳回」"); return; }
+  if (!adopted.length) { toast("请先勾选要采纳的用例", "采纳即评审通过；要整体退回请用终审门禁的「请修改」"); return; }
   if (S.gate !== "human_review") { toast("终审门禁尚未就绪", "等测试执行完成、人工验收卡弹出后即可一键提交"); return; }
   try {
     const resp = await api(`/api/sessions/${S.tid}/review/adopt`, {
@@ -1961,13 +1961,13 @@ function openGate(gate, payload) {
   if (gate === "requirement_review") {
     // 需求确认门禁：字段可编辑，「确认需求」进制图 /「驳回」退回补充需求
     $("btnApprove").textContent = "确认需求";
-    $("btnReject").textContent = "驳回，先补充需求";
+    $("btnReject").textContent = "请先补充需求";
     $("btnReject").classList.remove("hidden");
     $("btnApprove").classList.remove("hidden");
     S.rrEdits = {};
     body.appendChild(gateRequirementBody(S.gatePayload));
   } else {
-    $("btnReject").textContent = "驳回";
+    $("btnReject").textContent = "请修改";
     $("btnApprove").textContent = "通过";
     $("btnReject").classList.remove("hidden");
     $("btnApprove").classList.remove("hidden");
@@ -2738,7 +2738,7 @@ function setLibTab(tab) {
   });
   const hb = document.querySelector(".lib-drawer-head b");
   const hsub = document.querySelector(".lib-drawer-sub");
-  if (hb) hb.textContent = S.lib.tab === "environment" ? "🌐 环境与代码源" : "☰ TC-CHECKLIST";
+  if (hb) hb.textContent = S.lib.tab === "environment" ? "环境与代码源" : "TC-CHECKLIST";
   if (hsub) hsub.textContent = S.lib.tab === "environment" ? "部署环境文档（AGENTS.md 式主索引）· 独立代码仓库配置" : "testcases 检查清单";
 }
 
@@ -3683,19 +3683,53 @@ function libReaderArticle(node) {
     art.appendChild(h("div", "cl-empty", "该目录暂无 checklist.md（仅路由标签 scenario.md）。"));
     return art;
   }
-  (node.sections || []).forEach((sec) => art.appendChild(libReaderSection(sec)));
+  (node.sections || []).forEach((sec, si) => art.appendChild(libReaderSection(sec, node.rel_dir, si)));
   return art;
 }
 
-function libReaderSection(sec) {
+/* 清单阅读里的勾选进度（个人轻量进度，存本地 localStorage，不上传） */
+function libCheckStorageKey(rel, si, ii) {
+  return `df-check:${rel}:${si}:${ii}`;
+}
+
+function libReaderSection(sec, rel = "", si = 0) {
   const wrap = h("section", "lib-sec");
+  const cat = String(sec.category || "未分节");
+  if (cat.includes("正向")) wrap.classList.add("sec-pos");
+  else if (cat.includes("反向")) wrap.classList.add("sec-neg");
+  else if (cat.includes("边界")) wrap.classList.add("sec-edge");
   const head = h("h2", "lib-sec-title");
-  head.appendChild(h("span", null, sec.category || "未分节"));
-  head.appendChild(h("span", "lib-sec-count", `${(sec.items || []).length} 条`));
+  head.appendChild(h("span", "lib-sec-name", cat));
+  const count = h("span", "lib-sec-count", `${(sec.items || []).length} 条`);
+  const prog = h("span", "lib-sec-progress");
+  head.append(count, prog);
   wrap.appendChild(head);
+  const bar = h("div", "lib-sec-bar");
+  bar.appendChild(h("i"));
+  wrap.appendChild(bar);
   const ul = h("ul", "lib-items");
-  (sec.items || []).forEach((it) => {
+  const items = sec.items || [];
+  const refresh = () => {
+    const done = ul.querySelectorAll(".lib-check:checked").length;
+    prog.textContent = done ? `已勾选 ${done} / ${items.length}` : "";
+    bar.firstChild.style.width = items.length ? `${(done / items.length) * 100}%` : "0";
+  };
+  items.forEach((it, ii) => {
     const li = h("li", "lib-item");
+    const cb = h("input", "lib-check");
+    cb.type = "checkbox";
+    cb.title = "勾选已完成";
+    try { cb.checked = localStorage.getItem(libCheckStorageKey(rel, si, ii)) === "1"; } catch { /* 本地存储不可用时忽略 */ }
+    li.classList.toggle("done", cb.checked);
+    cb.onchange = () => {
+      try {
+        if (cb.checked) localStorage.setItem(libCheckStorageKey(rel, si, ii), "1");
+        else localStorage.removeItem(libCheckStorageKey(rel, si, ii));
+      } catch { /* 忽略 */ }
+      li.classList.toggle("done", cb.checked);
+      refresh();
+    };
+    li.appendChild(cb);
     li.appendChild(h("span", "lib-pri-badge " + (it.priority || "other").toLowerCase(), it.priority || "—"));
     const txt = h("span", "lib-item-text");
     txt.innerHTML = mdInline(it.text || "");
@@ -3703,6 +3737,7 @@ function libReaderSection(sec) {
     ul.appendChild(li);
   });
   wrap.appendChild(ul);
+  refresh();
   return wrap;
 }
 
@@ -3711,8 +3746,9 @@ function gateReviewBody(p) {
   const ts = p.test_summary || {};
   const stats = h("div", "g-stats");
   const stat = (label, val, bad) => {
-    const d = h("div", "g-stat" + (bad ? " bad" : ""));
-    d.appendChild(h("b", null, String(val)));
+    const s = String(val);
+    const d = h("div", "g-stat" + (bad ? " bad" : "") + (s.length > 10 ? " long" : ""));
+    d.appendChild(h("b", null, s));
     d.appendChild(h("span", null, label));
     return d;
   };
@@ -4567,51 +4603,56 @@ function renderWorkbench() {
   const gates = data.filter((s) => s.gate).length;
   $("wbSub").textContent = `待处理门禁 ${gates} · 待我处理 ${todo.length} · 已完成 ${recentDone.length}`;
   box.innerHTML = "";
-  box.appendChild(wbPanel("todo", {
+  const board = h("div", "wb-board");
+  const mainCol = h("div", "wb-col wb-col-main");
+  const sideCol = h("div", "wb-col wb-col-side");
+  mainCol.appendChild(wbPanel("todo", {
     title: "待我处理",
     hint: "门禁 / 进行中 / 可继续",
     items: todo,
-    pageSize: 5,
+    pageSize: 6,
     loading: false,
-    emptyText: "暂无待处理任务。任务停在需求确认、人工验收或等待继续时会出现在这里。",
+    emptyText: "暂无待处理任务。停在需求确认、人工验收或等待继续时会出现在这里。",
     emptyGood: true,
     rowEl: (s) => wbTaskRow(s, { gate: !!s.gate }),
     onMore: showTasksPage,
     moreLabel: "全部任务 →",
   }));
-  box.appendChild(wbPanel("assets", {
-    title: "测试资产",
-    hint: `清单 ${wb.checklistItems} 条 · 用例 ${wb.casesTotal} 条`,
-    items: wb.assets,
-    pageSize: 5,
-    loading: !wb.loaded,
-    emptyText: "暂无测试资产。可在「测试资产」页沉淀清单或登记用例。",
-    rowEl: wbSimpleRow,
-    onMore: () => openAssetsPage(S.lib.tab === "cases" ? "cases" : "checklist"),
-    moreLabel: "打开资产 →",
-  }));
-  box.appendChild(wbPanel("done", {
+  mainCol.appendChild(wbPanel("done", {
     title: "最近完成",
     hint: "按完成时间倒序",
     items: recentDone,
-    pageSize: 5,
+    pageSize: 4,
     loading: false,
     emptyText: "暂无已完成任务。",
     rowEl: (s) => wbTaskRow(s),
     onMore: () => { S.taskFilter = "done"; showTasksPage(); },
     moreLabel: "已完成任务 →",
   }));
-  box.appendChild(wbPanel("notes", {
+  sideCol.appendChild(wbPanel("notes", {
     title: "需求记事本",
     hint: `业务线 ${wb.noteLines} 条`,
     items: wb.notes,
-    pageSize: 5,
+    pageSize: 3,
     loading: !wb.loaded,
     emptyText: "暂无需求条目。到「需求记事本」创建业务线与条目。",
     rowEl: wbSimpleRow,
     onMore: () => openNotebookPage(),
     moreLabel: "打开记事本 →",
   }));
+  sideCol.appendChild(wbPanel("assets", {
+    title: "清单与用例",
+    hint: `清单 ${wb.checklistItems} 条 · 用例 ${wb.casesTotal} 条`,
+    items: wb.assets,
+    pageSize: 4,
+    loading: !wb.loaded,
+    emptyText: "暂无测试资产。可在「清单与用例」页沉淀清单或登记用例。",
+    rowEl: wbSimpleRow,
+    onMore: () => openAssetsPage(S.lib.tab === "cases" ? "cases" : "checklist"),
+    moreLabel: "打开知识库 →",
+  }));
+  board.append(mainCol, sideCol);
+  box.appendChild(board);
 }
 
 const TASK_FILTERS = [
@@ -5139,8 +5180,8 @@ function updateComposer() {
     input.disabled = true;
   } else if (S.gate) {
     hint.textContent = S.gate === "requirement_review"
-      ? "需求确认待决策 — 请在确认窗中核对字段并确认或驳回"
-      : "人工验收待决策 — 弹窗内通过 / 驳回，或「⟲ 改需求重跑」回退改需求";
+      ? "需求确认待决策 — 请在确认窗中核对字段并确认或补充需求"
+      : "人工验收待决策 — 评审抽屉内通过 / 请修改，或「⟲ 改需求重跑」回退改需求";
     send.disabled = true;
     input.disabled = true;
   } else if (S.stopped && S.stage !== "done") {
@@ -6161,8 +6202,8 @@ function boot() {
   $("btnCaseDetailAdopt").onclick = toggleCaseDetailAdopt;
   $("btnCaseDetailDelete").onclick = deleteCaseFromDetail;
   // TC-CHECKLIST / 环境：任务详情内开抽屉；其余页面走一级页面
-  $("btnLibrary").onclick = onLibraryChip;
-  $("btnEnvironments").onclick = onEnvChip;
+  if ($("btnLibrary")) $("btnLibrary").onclick = onLibraryChip;
+  if ($("btnEnvironments")) $("btnEnvironments").onclick = onEnvChip;
   $("btnLibDrawerClose").onclick = closeLibDrawer;
   $("libTabEnv").onclick = async () => { setLibTab("environment"); showLibDrawer(); await loadEnvManager(); };
   $("libScrim").onclick = closeLibDrawer;

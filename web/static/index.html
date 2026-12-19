@@ -11,7 +11,7 @@
     document.documentElement.dataset.theme = t;
   })();
 </script>
-<link rel="stylesheet" href="/static/style.css?v=4">
+<link rel="stylesheet" href="/static/style.css?v=5">
 <script src="/static/vendor/mermaid.min.js"></script>
 </head>
 <body>
@@ -19,22 +19,24 @@
 
   <!-- ── 顶栏 ─────────────────────────────────────── -->
   <header class="topbar">
-    <button id="btnSidebar" class="icon-btn only-mobile" title="会话列表">≡</button>
+    <button id="btnSidebar" class="icon-btn only-mobile" title="会话列表" aria-label="打开导航">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+    </button>
     <div class="brand">
       <span class="brand-mark"></span>
       <span class="brand-name">Case<em>Craft</em></span>
-      <span class="brand-sub">需求 → 测试 全链路</span>
+      <span class="brand-sub">需求 · 清单 · 知识库</span>
     </div>
 
     <nav id="stepper" class="stepper" aria-label="流程进度"></nav>
 
     <div class="top-actions">
-      <button id="btnLibrary" class="chip" title="浏览 TC-CHECKLIST · testcases 检查清单（右侧抽屉）">☰ TC-CHECKLIST</button>
-      <button id="btnEnvironments" class="chip" title="全局部署环境文档与代码仓库配置（自然语言规范化）">🌐 环境</button>
       <button id="btnHealth" class="chip" title="Agent 切换 · 运行配置">
         <span class="dot" id="healthDot"></span><span id="healthText">检测中</span>
       </button>
-      <button id="btnTheme" class="icon-btn" title="切换明暗主题">◐</button>
+      <button id="btnTheme" class="icon-btn" title="切换明暗主题" aria-label="切换明暗主题">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>
+      </button>
     </div>
   </header>
   <div id="flowbar" class="flowbar" hidden></div>
@@ -46,25 +48,35 @@
 
     <!-- ── 左栏：一级导航 ───────────────────────────── -->
     <aside id="sidebar" class="sidebar">
+      <div class="side-label">我的空间</div>
       <nav class="side-nav" aria-label="主导航">
         <button id="navWorkbench" class="side-nav-item active" type="button">
-          <span class="side-nav-ico">▦</span><span>工作台</span>
+          <span class="side-nav-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="3.5" width="7" height="4.5" rx="1.4"/><rect x="13.5" y="11" width="7" height="9.5" rx="1.6"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.6"/></svg></span><span>工作台</span>
           <span id="gateCount" class="nav-badge hidden"></span>
         </button>
+        <button id="navNotebook" class="side-nav-item" type="button">
+          <span class="side-nav-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.5 4.5A1.5 1.5 0 0 1 7 3h11.5v15H7a1.5 1.5 0 0 0-1.5 1.5z"/><path d="M5.5 19.5A1.5 1.5 0 0 0 7 21h11.5v-3"/><path d="M9.5 7.5h6M9.5 11h4"/></svg></span><span>需求记事本</span>
+        </button>
         <button id="navTasks" class="side-nav-item" type="button">
-          <span class="side-nav-ico">☰</span><span>任务</span>
+          <span class="side-nav-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.2l1.4 1.4L8 5M4 12.2l1.4 1.4L8 11M4 18.2l1.4 1.4L8 17"/><path d="M11 6h9M11 12h9M11 18h5.5"/></svg></span><span>任务</span>
           <span id="taskCount" class="nav-count hidden"></span>
         </button>
+        <div class="side-label">知识库</div>
         <button id="navAssets" class="side-nav-item" type="button">
-          <span class="side-nav-ico">⛁</span><span>测试资产</span>
+          <span class="side-nav-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="3.5" width="15" height="17" rx="2.2"/><path d="M8.5 8.5l1.3 1.3 2.4-2.6M8.5 14.5l1.3 1.3 2.4-2.6M14 8.5h2.5M14 14.5h2.5"/></svg></span><span>清单与用例</span>
         </button>
-        <button id="navNotebook" class="side-nav-item" type="button">
-          <span class="side-nav-ico">📓</span><span>需求记事本</span>
-        </button>
+        <div class="side-label">配置</div>
         <button id="navEnv" class="side-nav-item" type="button">
-          <span class="side-nav-ico">🌐</span><span>环境与代码源</span>
+          <span class="side-nav-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c3 3.2 3 13.8 0 17M12 3.5c-3 3.2-3 13.8 0 17"/></svg></span><span>环境与代码源</span>
         </button>
       </nav>
+      <div class="side-space">
+        <span class="side-space-avatar">我</span>
+        <div class="side-space-text">
+          <b>个人空间</b>
+          <span>本地知识库 · 轻协作</span>
+        </div>
+      </div>
     </aside>
     <div id="scrim" class="scrim" hidden></div>
 
@@ -105,8 +117,8 @@
       <section id="assetsView" class="workbench-view hidden">
         <div class="wb-head">
           <div>
-            <h2>测试资产</h2>
-            <p>清单库与跨会话用例库</p>
+            <h2>清单与用例</h2>
+            <p>知识库：按业务沉淀的检查清单与跨会话用例</p>
           </div>
         </div>
         <div class="asset-surface">
@@ -406,9 +418,9 @@
       <button id="btnGatePeek" class="btn ghost">查看完整产物</button>
       <button id="btnGateReedit" class="btn ghost hidden">⟲ 修改需求重制图</button>
       <span class="spacer"></span>
-      <button id="btnReject" class="btn danger">驳回</button>
+      <button id="btnReject" class="btn danger">请修改</button>
       <button id="btnApprove" class="btn primary">通过</button>
-      <button id="btnGateSubmit" class="btn danger hidden">提交意见并驳回</button>
+      <button id="btnGateSubmit" class="btn danger hidden">提交意见并退回</button>
     </footer>
   </div>
 </div>
@@ -669,6 +681,6 @@
 
 <div id="toasts" class="toasts"></div>
 
-<script src="/static/app.js?v=4"></script>
+<script src="/static/app.js?v=5"></script>
 </body>
 </html>
