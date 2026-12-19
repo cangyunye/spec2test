@@ -1993,13 +1993,17 @@ function openGate(gate, payload) {
 /* 需求确认卡（制图前门禁）：逐字段可编辑，AI 推断字段高亮；只回传被改动的字段 */
 function gateRequirementBody(p) {
   const wrap = h("div", "rr-wrap");
+  if ((p.fields || []).some((f) => f.source === "mock"))
+    wrap.appendChild(h("div", "warn",
+      "LLM 调用失败，以下字段来自 Mock 演示兜底（与你的需求无关），请勿直接确认；修复 Agent 配置后重新发送需求。"));
   const list = h("div", "rr-list");
   (p.fields || []).forEach((f) => {
     const row = h("div", "rr-row" + (f.inferred ? " inferred" : ""));
     const head = h("div", "rr-head");
     head.appendChild(h("span", "rr-label", f.label || f.key));
     if (f.inferred)
-      head.appendChild(h("span", "rr-badge", f.source === "doc" ? "文档抽取" : "AI 推断"));
+      head.appendChild(h("span", "rr-badge",
+        f.source === "doc" ? "文档抽取" : f.source === "mock" ? "Mock 演示数据" : "AI 推断"));
     head.appendChild(h("span", "rr-key mono", f.key));
     row.appendChild(head);
     row.appendChild(rrControl(f));

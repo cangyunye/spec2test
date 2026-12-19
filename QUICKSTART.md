@@ -17,7 +17,7 @@ DevFlow 不直连任何 LLM 供应商：澄清 / 制图 / 用例 / 脑补都在 
 
 ```bash
 DEVFLOW_AGENT=opencode                        # opencode | pi
-#AGENT_MODEL=opencode-go/deepseek-v4-flash    # 留空 = Agent 本体默认
+#AGENT_MODEL=opencode-go/deepseek-v4.1-flash    # 留空 = Agent 本体默认
 LLM_USE_MOCK_FALLBACK=1                       # Agent 不可用时用演示数据兜底（生产可设 0）
 DEVFLOW_PROVIDERS=agent                       # =mock 时检索/改码/用例全走 Mock（离线/CI）
 DEVFLOW_ARTIFACTS_AUTO=1                      # 阶段推进时自动同步 artifacts/<tid>/ 四份人读文档
